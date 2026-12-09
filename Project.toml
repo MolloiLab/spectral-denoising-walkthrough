@@ -1,0 +1,15 @@
+name = "SpectralDenoisingWalkthrough"
+authors = ["Dale Black <djblack@uci.edu>"]
+
+[deps]
+InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+Markdown = "d6f4376e-aef5-505a-96c1-9c027394607a"
+PlutoUI = "7f904dfe-b85e-4ff6-b463-dae2292396a8"
+Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+WasmMakie = "782397d3-b2e0-4093-86f4-3070b4a5c6bd"
+
+[compat]
+PlutoUI = "0.7"
+WasmMakie = "0.3"
+julia = "~1.12, ~1.13"

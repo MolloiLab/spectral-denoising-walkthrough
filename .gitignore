@@ -1,0 +1,4 @@
+docs/dist/
+*.pluto-cache.toml
+.DS_Store
+*.log
