@@ -1,15 +1,11 @@
-# Root route: embeds the Snapshot.jl interactive WasmGC notebook fragment natively inline.
+# Root route: embeds the interactive Snapshot.jl notebook natively via Therapy's SnapshotNotebook.
 
 function index()
-    base = get(ENV, "WALKTHROUGH_BASE", "")
-    nb_dir = joinpath(@__DIR__, "..", "..", "notebooks-static")
-    frag_path = joinpath(nb_dir, "spectral_denoising_walkthrough.fragment.html")
-    if isfile(frag_path)
-        frag = replace(read(frag_path, String), "__PI_ASSETS_BASE__" => "$(base)/notebooks-static")
-        return RawHtml(frag)
-    end
+    base = rstrip(get(ENV, "WALKTHROUGH_BASE", ""), '/')
+    assets_base = isempty(base) ? "/notebooks-static" : "$(base)/notebooks-static"
+    frag_path = joinpath(@__DIR__, "..", "..", "notebooks-static", "spectral_denoising_walkthrough.fragment.html")
     return Div(
-        :class => "p-8 text-center opacity-60",
-        "Walkthrough export not built yet. Run: julia --project=snapshot-build snapshot-build/build_notebook.jl",
+        :class => "wt-stage px-5 sm:px-9 lg:px-11 py-8 sm:py-10 overflow-x-clip",
+        SnapshotNotebook(frag_path; assets_base = assets_base),
     )
 end

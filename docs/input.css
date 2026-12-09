@@ -1,0 +1,171 @@
+@import "tailwindcss";
+@source "./src/**/*.jl";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JuliaMono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+
+@layer base {
+  :root {
+    --bg: #f6f5f1;
+    --surface: #ffffff;
+    --surface-2: #eae8e1;
+    --stage-bg: #f1efe8;
+    --text: #141413;
+    --text-2: #373735;
+    --text-3: #575752;
+    --hairline: rgba(20, 20, 19, 0.12);
+    --hairline-strong: rgba(20, 20, 19, 0.24);
+    --accent: #15803d;
+    --accent-on: #ffffff;
+    --accent-secondary: #2563eb;
+    --julia-purple: #9333ea;
+    --julia-red: #dc2626;
+    --header-bg: rgba(246, 245, 241, 0.90);
+    --nav-hover: rgba(20, 20, 19, 0.07);
+    --stage-border: rgba(20, 20, 19, 0.13);
+    --shadow: 0 1px 2px rgba(20, 20, 19, 0.05), 0 6px 18px rgba(20, 20, 19, 0.04);
+  }
+
+  .dark {
+    --bg: #0f1117;
+    --surface: #171b24;
+    --surface-2: #242a38;
+    --stage-bg: #1e2330;
+    --text: #f3f4f6;
+    --text-2: #cbd0da;
+    --text-3: #99a2b2;
+    --hairline: rgba(245, 246, 248, 0.13);
+    --hairline-strong: rgba(245, 246, 248, 0.26);
+    --accent: #4ade80;
+    --accent-on: #052e16;
+    --accent-secondary: #60a5fa;
+    --julia-purple: #c084fc;
+    --julia-red: #f87171;
+    --header-bg: rgba(15, 17, 23, 0.90);
+    --nav-hover: rgba(245, 246, 248, 0.09);
+    --stage-border: rgba(245, 246, 248, 0.14);
+    --shadow: 0 2px 12px rgba(0, 0, 0, 0.42);
+  }
+
+  html.dark { color-scheme: dark; }
+  html:not(.dark) { color-scheme: light; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background-color: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    overscroll-behavior: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button { cursor: pointer; }
+}
+
+@layer components {
+  .wt-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2.15rem;
+    height: 2.15rem;
+    border-radius: 0.5rem;
+    color: var(--text-2);
+    background: transparent;
+    border: 1px solid transparent;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .wt-icon-btn:hover {
+    color: var(--text);
+    background: var(--nav-hover);
+  }
+
+  .wt-stage {
+    background: var(--surface);
+    border: 1px solid var(--stage-border);
+    border-radius: 0.9rem;
+    box-shadow: var(--shadow);
+  }
+}
+
+/* ── Official Snapshot.jl Native Embedded Pluto Notebook Theme Bridge ────── */
+.therapy-snapshot-notebook {
+  --color-base-100: var(--surface);
+  --color-base-200: var(--stage-bg);
+  --color-base-300: var(--surface-2);
+  --color-base-content: var(--text);
+  --color-primary: var(--accent);
+  --color-primary-content: var(--accent-on);
+  --color-secondary: var(--accent-secondary);
+  --color-secondary-content: #ffffff;
+  --color-accent: var(--julia-purple);
+  --color-accent-content: #ffffff;
+  --color-neutral: var(--text-2);
+  --color-neutral-content: var(--bg);
+  --color-info: var(--accent-secondary);
+  --color-success: var(--accent);
+  --color-warning: #d97706;
+  --color-error: var(--julia-red);
+  --snapshot-toc-top: 5.5rem;
+  color: var(--text);
+}
+
+.therapy-snapshot-notebook pluto-notebook {
+  background: transparent !important;
+  padding: 0 !important;
+  max-width: 100% !important;
+}
+
+.therapy-snapshot-notebook pluto-cell {
+  background: transparent !important;
+  color: var(--text);
+}
+
+.therapy-snapshot-notebook pluto-output {
+  font-family: var(--font-sans) !important;
+  font-size: 16px !important;
+  line-height: 1.65;
+  color: var(--text) !important;
+}
+
+.therapy-snapshot-notebook pluto-output h1,
+.therapy-snapshot-notebook pluto-output h2,
+.therapy-snapshot-notebook pluto-output h3,
+.therapy-snapshot-notebook pluto-output h4 {
+  font-family: var(--font-sans) !important;
+  color: var(--text) !important;
+  letter-spacing: -0.02em;
+}
+
+.therapy-snapshot-notebook canvas {
+  max-width: 100% !important;
+  height: auto !important;
+  display: block;
+  margin: 0.25rem auto;
+  border-radius: 0.5rem;
+  background: #ffffff;
+}
+
+.therapy-snapshot-notebook input[type="range"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.therapy-snapshot-notebook select {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--hairline-strong);
+  border-radius: 0.45rem;
+  padding: 0.3rem 0.65rem;
+  font-size: 0.92rem;
+}
+
+.therapy-snapshot-notebook .snap-theme-picker {
+  display: none !important;
+}

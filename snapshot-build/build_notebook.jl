@@ -1,28 +1,29 @@
-#!/usr/bin/env julia
-# Export spectral_denoising_walkthrough.jl into docs/notebooks-static/ via Snapshot.jl.
+# Export spectral_denoising_walkthrough.jl as a native Therapy.jl fragment + WasmGC islands.
 #
-# Usage (from repo root):
+# Run from repo root:
 #   julia --project=snapshot-build snapshot-build/build_notebook.jl
 
-using Snapshot
-
 const REPO_ROOT = normpath(joinpath(@__DIR__, ".."))
-const NOTEBOOK  = joinpath(REPO_ROOT, "spectral_denoising_walkthrough.jl")
-const OUT_DIR   = joinpath(REPO_ROOT, "docs", "notebooks-static")
+push!(LOAD_PATH, REPO_ROOT)
+
+using Snapshot
+const NB_PATH = joinpath(REPO_ROOT, "spectral_denoising_walkthrough.jl")
+const OUT_DIR = joinpath(REPO_ROOT, "docs", "notebooks-static")
 
 mkpath(OUT_DIR)
-println("Exporting $(basename(NOTEBOOK)) -> $(OUT_DIR) ...")
-flush(stdout)
+println("Exporting $(NB_PATH) -> $(OUT_DIR) ...")
 
-html = export_notebook(
-    NOTEBOOK;
+out = Snapshot.export_notebook(
+    NB_PATH;
     output_dir = OUT_DIR,
-    env_dir = REPO_ROOT,
+    islands = true,
     verify = true,
-    therapy = true,
+    oracle_samples = 4,
+    theme_picker = false,
     fragment = true,
+    fragment_dependencies = :host,
     assets_base = "__PI_ASSETS_BASE__",
-    optimize = :size,
     max_wasm_size_per_group = 6_000_000,
 )
-println("Exported: $(html)")
+
+println("Export complete: $(out)")

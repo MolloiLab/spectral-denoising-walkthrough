@@ -1,0 +1,5 @@
+[app]
+title = "Spectral CT VMI Walkthrough"
+tailwind = true
+dark_mode = true
+view_transitions = false

@@ -39,6 +39,7 @@ using PlutoUI: Select, Slider, TableOfContents
 using WasmMakie:
     Axis,
     Axis3,
+    Colorbar,
     DataAspect,
     Figure,
     Fixed,
@@ -50,6 +51,7 @@ using WasmMakie:
     hidedecorations!,
     hlines!,
     lines!,
+    linesegments!,
     poly!,
     rowgap!,
     rowsize!,
@@ -96,9 +98,9 @@ SEC8_DATA = include(joinpath(@__DIR__, "data", "sec8.jl"));
 md"""
 # Platform-Independent Virtual Monoenergetic Imaging: Interactive Visual Walkthrough
 
-A live, browser-interactive, equation-by-equation guide to *Platform-Independent Virtual Monoenergetic Imaging for Spectral CT and Virtual Imaging Trials*. Every equation in the paper (**Eqs. 1–30**) is explained in plain language and paired with real simulated scans of a **calibration phantom** (Gammex 472) and a **human chest phantom** (XCAT adult male heart) on a four-bin photon-counting CT scanner (**Siemens NAEOTOM Alpha**, matched clinical dose `10.12 mGy`).
+An interactive, equation-by-equation guide to *Platform-Independent Virtual Monoenergetic Imaging for Spectral CT and Virtual Imaging Trials*. Every equation in the paper (**Eqs. 1–30**) is explained in plain language and paired with real simulated four-bin photon-counting CT scans of a **calibration phantom** (Gammex 472) and a **human chest phantom** (XCAT adult male heart) on a **Siemens NAEOTOM Alpha** at matched clinical dose (`10.12 mGy`).
 
-Every slider, dropdown, 2D CT slice, sinogram, noise curve, and 3D CT scanner diagram compiles from pure Julia to **client-side WebAssembly (WasmGC)** via `WasmTarget.jl`, `WasmMakie.jl`, and `Snapshot.jl`, so every control updates live right in your browser with no Julia server.
+Use the sliders, dropdowns, and rotatable 3D views throughout each section to inspect how every step of the denoising chain behaves on real spectral CT measurements.
 """
 
 # ╔═╡ 00000001-0000-4000-8000-000000000008
@@ -274,6 +276,147 @@ begin
         return nothing
     end
 
+    function add_panel_header_span!(fig::Figure, title_row::Int, col_lo::Int, col_hi::Int, title::String, subtitle::String)
+        Label(
+            fig[title_row, col_lo:col_hi],
+            title;
+            fontsize = FIG_STYLE.title_fs,
+            font = :bold,
+            color = FIG_STYLE.text,
+            halign = :left,
+            valign = :bottom,
+            tellwidth = false,
+            tellheight = false,
+        )
+        Label(
+            fig[title_row + 1, col_lo:col_hi],
+            subtitle;
+            fontsize = FIG_STYLE.subtitle_fs,
+            color = FIG_STYLE.subtitle,
+            halign = :left,
+            valign = :top,
+            tellwidth = false,
+            tellheight = false,
+        )
+        return nothing
+    end
+
+    function weight_hex(w::Float64)::String
+        t = clamp(w, 0.0, 1.0)
+        r = round(Int, 238.0 + t * (21.0 - 238.0))
+        g = round(Int, 242.0 + t * (128.0 - 242.0))
+        b = round(Int, 246.0 + t * (61.0 - 246.0))
+        return @sprintf("#%02x%02x%02x", r, g, b)
+    end
+
+    function lcg_next(state::UInt64)::Tuple{UInt64, Float64}
+        ns = state * UInt64(6364136223846793005) + UInt64(1442695040888963407)
+        u = Float64((ns >> 11) & UInt64(0x001fffffffffffff)) / 9007199254740992.0
+        return (ns, max(u, 1.0e-12))
+    end
+
+    function sample_poisson(state::UInt64, lam::Float64)::Tuple{UInt64, Float64}
+        if lam <= 0.0
+            return (state, 0.0)
+        elseif lam < 30.0
+            L = exp(-lam)
+            k = 0
+            p = 1.0
+            st = state
+            while true
+                k += 1
+                st, u = lcg_next(st)
+                p *= u
+                if p <= L
+                    return (st, Float64(k - 1))
+                end
+            end
+        else
+            # Box-Muller normal approximation (virtually exact for Poisson lam >= 30).
+            st1, u1 = lcg_next(state)
+            st2, u2 = lcg_next(st1)
+            z = sqrt(-2.0 * log(u1)) * cos(2.0 * pi * u2)
+            return (st2, max(0.0, round(lam + sqrt(lam) * z)))
+        end
+    end
+
+    function quad3d!(ax::Axis3, p1::Tuple{Float64, Float64, Float64}, p2::Tuple{Float64, Float64, Float64}, p3::Tuple{Float64, Float64, Float64}, p4::Tuple{Float64, Float64, Float64}, hex_col::String, alpha::Float64)
+        X = [p1[1] p2[1]; p4[1] p3[1]]
+        Y = [p1[2] p2[2]; p4[2] p3[2]]
+        Z = [p1[3] p2[3]; p4[3] p3[3]]
+        if alpha < 0.999
+            surface!(ax, X, Y, Z; color = (hex_col, alpha))
+        else
+            surface!(ax, X, Y, Z; color = hex_col)
+        end
+        return nothing
+    end
+
+    function cylinder3d!(ax::Axis3, cx::Float64, cy::Float64, r::Float64, z0::Float64, z1::Float64, wall_col::String, cap_col::String, edge_col::String, n_seg::Int)
+        Xw = Matrix{Float64}(undef, n_seg, 2)
+        Yw = Matrix{Float64}(undef, n_seg, 2)
+        Zw = Matrix{Float64}(undef, n_seg, 2)
+        Xt = Matrix{Float64}(undef, n_seg, 2)
+        Yt = Matrix{Float64}(undef, n_seg, 2)
+        Zt = Matrix{Float64}(undef, n_seg, 2)
+        ex = Vector{Float64}(undef, n_seg)
+        ey = Vector{Float64}(undef, n_seg)
+        ez = Vector{Float64}(undef, n_seg)
+        for i in 1:n_seg
+            t = 2.0 * pi * Float64(i - 1) / Float64(n_seg - 1)
+            px = cx + r * cos(t)
+            py = cy + r * sin(t)
+            Xw[i, 1] = px; Xw[i, 2] = px
+            Yw[i, 1] = py; Yw[i, 2] = py
+            Zw[i, 1] = z0; Zw[i, 2] = z1
+            Xt[i, 1] = cx; Xt[i, 2] = px
+            Yt[i, 1] = cy; Yt[i, 2] = py
+            Zt[i, 1] = z1; Zt[i, 2] = z1
+            ex[i] = px; ey[i] = py; ez[i] = z1 + 0.05
+        end
+        surface!(ax, Xw, Yw, Zw; color = wall_col)
+        surface!(ax, Xt, Yt, Zt; color = cap_col)
+        lines!(ax, ex, ey, ez; color = edge_col, linewidth = 1.4)
+        return nothing
+    end
+
+    function rod_cap3d!(ax::Axis3, cx::Float64, cy::Float64, r::Float64, z_top::Float64, cap_col::String, edge_col::String)
+        n_seg = 18
+        Xt = Matrix{Float64}(undef, n_seg, 2)
+        Yt = Matrix{Float64}(undef, n_seg, 2)
+        Zt = Matrix{Float64}(undef, n_seg, 2)
+        ex = Vector{Float64}(undef, n_seg)
+        ey = Vector{Float64}(undef, n_seg)
+        ez = Vector{Float64}(undef, n_seg)
+        for i in 1:n_seg
+            t = 2.0 * pi * Float64(i - 1) / Float64(n_seg - 1)
+            px = cx + r * cos(t)
+            py = cy + r * sin(t)
+            Xt[i, 1] = cx; Xt[i, 2] = px
+            Yt[i, 1] = cy; Yt[i, 2] = py
+            Zt[i, 1] = z_top; Zt[i, 2] = z_top
+            ex[i] = px; ey[i] = py; ez[i] = z_top + 0.06
+        end
+        surface!(ax, Xt, Yt, Zt; color = cap_col)
+        lines!(ax, ex, ey, ez; color = edge_col, linewidth = 1.5)
+        return nothing
+    end
+
+    function box3d!(ax::Axis3, x0::Float64, x1::Float64, y0::Float64, y1::Float64, z0::Float64, z1::Float64, top_col::String, side_col::String, edge_col::String, lw::Float64)
+        quad3d!(ax, (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1), top_col, 1.0)
+        quad3d!(ax, (x0, y0, z0), (x1, y0, z0), (x1, y0, z1), (x0, y0, z1), side_col, 1.0)
+        quad3d!(ax, (x1, y0, z0), (x1, y1, z0), (x1, y1, z1), (x1, y0, z1), side_col, 1.0)
+        quad3d!(ax, (x1, y1, z0), (x0, y1, z0), (x0, y1, z1), (x1, y1, z1), side_col, 1.0)
+        quad3d!(ax, (x0, y1, z0), (x0, y0, z0), (x0, y0, z1), (x0, y1, z1), side_col, 1.0)
+        lines!(ax, [x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0], [z1 + 0.004, z1 + 0.004, z1 + 0.004, z1 + 0.004, z1 + 0.004]; color = edge_col, linewidth = lw)
+        lines!(ax, [x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0], [z0, z0, z0, z0, z0]; color = edge_col, linewidth = lw * 0.7)
+        lines!(ax, [x0, x0], [y0, y0], [z0, z1]; color = edge_col, linewidth = lw * 0.8)
+        lines!(ax, [x1, x1], [y0, y0], [z0, z1]; color = edge_col, linewidth = lw * 0.8)
+        lines!(ax, [x1, x1], [y1, y1], [z0, z1]; color = edge_col, linewidth = lw * 0.8)
+        lines!(ax, [x0, x0], [y1, y1], [z0, z1]; color = edge_col, linewidth = lw * 0.8)
+        return nothing
+    end
+
     function draw_pill_box!(ax::Axis, x0::Float64, x1::Float64, y0::Float64, y1::Float64)
         poly!(
             ax,
@@ -420,48 +563,140 @@ let
     c_hu = decode_mat12(d.cardiac_70)
     z_hu = decode_mat12(d.cardiac_zoom_70)
 
-    fig = Figure(size = (1460, 560), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
-    add_panel_header!(fig, 1, 1, "A. Gammex 472 (70 keV)", "16 Calibrated Iodine & Calcium Rods")
-    axA = Axis(fig[4, 1]; aspect = DataAspect())
-    hidedecorations!(axA)
-    heatmap!(axA, g_hu; colormap = :grays, colorrange = (-150.0, 350.0))
+    fig = Figure(size = (1460, 620), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
 
-    add_panel_header!(fig, 1, 2, "B. XCAT Heart (70 keV)", "200 mm Cardiac FOV, 0.4 mm Slice")
-    axB = Axis(fig[4, 2]; aspect = DataAspect())
-    hidedecorations!(axB)
-    heatmap!(axB, c_hu; colormap = :grays, colorrange = (-160.0, 600.0))
+    add_panel_header!(fig, 1, 1, "A. Calibration Phantom", "16 Calcium, Iodine, Water Rods")
+    add_panel_header!(fig, 1, 2, "B. Human Chest Phantom", "Heart Section (Box = Close-Up)")
+    add_panel_header!(fig, 1, 3, "C. Coronary Close-Up", "Vessel Lumen and Plaque")
 
-    add_panel_header!(fig, 1, 3, "C. LAD Coronary Zoom", "0.39 mm Native Pixels + Plaque")
-    axC = Axis(fig[4, 3]; aspect = DataAspect())
-    hidedecorations!(axC)
-    heatmap!(axC, z_hu; colormap = :grays, colorrange = (-160.0, 600.0))
+    ax1 = Axis(fig[4, 1]; aspect = DataAspect())
+    heatmap!(ax1, g_hu; colormap = :grays, colorrange = (-300.0, 600.0))
+    hidedecorations!(ax1)
+
+    ax2 = Axis(fig[4, 2]; aspect = DataAspect())
+    heatmap!(ax2, c_hu; colormap = :grays, colorrange = (-300.0, 600.0))
+    lines!(
+        ax2,
+        [d.bx0, d.bx1, d.bx1, d.bx0, d.bx0],
+        [d.by0, d.by0, d.by1, d.by1, d.by0];
+        color = FIG_STYLE.ray,
+        linewidth = 3.0,
+    )
+    hidedecorations!(ax2)
+
+    ax3 = Axis(fig[4, 3]; aspect = DataAspect())
+    hm = heatmap!(ax3, z_hu; colormap = :grays, colorrange = (-200.0, 700.0))
+    hidedecorations!(ax3)
+
+    Colorbar(
+        fig[4, 4],
+        hm;
+        label = "CT Number at 70 keV (HU)",
+        labelsize = FIG_STYLE.label_fs,
+        ticklabelsize = FIG_STYLE.tick_fs,
+    )
 
     rowsize!(fig.layout, 1, Fixed(FIG_STYLE.title_h))
     rowsize!(fig.layout, 2, Fixed(FIG_STYLE.subtitle_h))
     rowsize!(fig.layout, 3, Fixed(FIG_STYLE.header_gap))
     rowgap!(fig.layout, FIG_STYLE.row_gap)
-    colgap!(fig.layout, 26)
+    colgap!(fig.layout, FIG_STYLE.col_gap)
     fig
 end
 
 # ╔═╡ 1a010003-1000-4000-8000-000000000001
 let
     d = SEC1_DATA
-    fig = Figure(size = (1460, 480), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
-    titles = ("A. Bin 1 (20–35 keV)", "B. Bin 2 (35–55 keV)", "C. Bin 3 (55–70 keV)", "D. Bin 4 (70+ keV)")
-    subs = ("Lowest Energy", "Just Above K-Edge", "Mid Spectrum", "Highest Energy")
+    nc = d.nc
+    col_grid = Float64[1.0 + Float64(nc - 1) * Float64(i - 1) / 179.0 for i in 1:180]
+    angle_grid = Float64[360.0 * Float64(j - 1) / 179.0 for j in 1:180]
+    bin_titles = ("Bin 1 (20-35 keV)", "Bin 2 (35-55 keV)", "Bin 3 (55-70 keV)", "Bin 4 (70+ keV)")
+    panel_letters = ("A", "B", "C", "D")
     sinos = (d.sino_b1, d.sino_b2, d.sino_b3, d.sino_b4)
+    sino_pos = ((1, 4, 1), (1, 4, 2), (6, 9, 1), (6, 9, 2))
+
+    fig = Figure(size = (1460, 1280), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
+
     for k in 1:4
-        add_panel_header!(fig, 1, k, titles[k], subs[k])
-        ax = Axis(fig[4, k]; aspect = DataAspect())
-        hidedecorations!(ax)
-        heatmap!(ax, decode_mat12(sinos[k]); colormap = :grays)
+        hdr_row, ax_row, col = sino_pos[k]
+        add_panel_header!(fig, hdr_row, col, panel_letters[k] * ". " * bin_titles[k], "Measured X-Ray Attenuation")
+        ax = Axis(
+            fig[ax_row, col];
+            xlabel = ax_row == 9 ? "Detector Position" : "",
+            ylabel = col == 1 ? "Gantry Angle (Deg)" : "",
+            yticks = [0.0, 90.0, 180.0, 270.0, 360.0],
+            xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
+            xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
+            xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
+            xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
+            spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
+            xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+        )
+        heatmap!(ax, col_grid, angle_grid, decode_mat12(sinos[k]); colormap = :viridis)
     end
-    rowsize!(fig.layout, 1, Fixed(FIG_STYLE.title_h))
-    rowsize!(fig.layout, 2, Fixed(FIG_STYLE.subtitle_h))
-    rowsize!(fig.layout, 3, Fixed(FIG_STYLE.header_gap))
+
+    # Full-width bottom panel: detected photons at 180 deg (log scale) with white-haloed dashed noise-free reference.
+    add_panel_header_span!(
+        fig, 11, 1, 2,
+        "E. Detected Photons at One Angle (180°): Calibration Phantom",
+        "Noisy Scan (Teal Lines) vs. Noise-Free Reference (Black Dashed, Log Scale)",
+    )
+    ax_prof = Axis(
+        fig[14, 1:2];
+        xlabel = "Detector Position (Center Row)",
+        ylabel = "Detected Photons",
+        yscale = log10,
+        yticks = ([10.0, 100.0, 1000.0, 10000.0], ["10", "100", "1,000", "10,000"]),
+        xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
+        xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
+        xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
+        xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
+        spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
+        xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+    )
+    y1s = (decode_vec(d.y1_b1), decode_vec(d.y1_b2), decode_vec(d.y1_b3), decode_vec(d.y1_b4))
+    y0s = (decode_vec(d.y0_b1), decode_vec(d.y0_b2), decode_vec(d.y0_b3), decode_vec(d.y0_b4))
+    n_p = length(y1s[1])
+    cols = Float64[1.0 + 2.0 * Float64(i - 1) for i in 1:n_p]
+    y_max = 0.0
+    for k in 1:4
+        yk1 = Float64[max(y1s[k][i], 1.0) for i in 1:n_p]
+        yk0 = Float64[max(y0s[k][i], 1.0) for i in 1:n_p]
+        y_max = max(y_max, maximum(yk1), maximum(yk0))
+        lines!(ax_prof, cols, yk1; color = (bin_color(k), 0.48), linewidth = 1.8)
+        lines!(ax_prof, cols, yk0; color = ("#ffffff", 0.88), linewidth = 4.2)
+        lines!(ax_prof, cols, yk0; color = FIG_STYLE.text, linestyle = :dash, linewidth = 2.2)
+    end
+    yE_lo = 4.0
+    yE_hi = max(y_max * 10.0, 45000.0)
+    ylims!(ax_prof, yE_lo, yE_hi)
+    xlims!(ax_prof, 1.0, Float64(nc))
+
+    draw_pill_box!(ax_prof, 0.025 * Float64(nc), 0.96 * Float64(nc), 0.16 * yE_hi, 0.88 * yE_hi)
+    leg_x = (0.04, 0.36, 0.68, 0.04, 0.36)
+    leg_y = (0.56, 0.56, 0.56, 0.27, 0.27)
+    leg_l = (bin_titles[1], bin_titles[2], bin_titles[3], bin_titles[4], "Noise-Free Reference")
+    leg_c = (FIG_STYLE.bin1, FIG_STYLE.bin2, FIG_STYLE.bin3, FIG_STYLE.bin4, FIG_STYLE.text)
+    for idx in 1:5
+        x0 = leg_x[idx] * Float64(nc)
+        y0 = leg_y[idx] * yE_hi
+        if idx == 5
+            lines!(ax_prof, [x0, x0 + 0.045 * Float64(nc)], [y0, y0]; color = leg_c[idx], linestyle = :dash, linewidth = 3.5)
+        else
+            lines!(ax_prof, [x0, x0 + 0.045 * Float64(nc)], [y0, y0]; color = leg_c[idx], linewidth = 3.5)
+        end
+        text!(ax_prof, x0 + 0.055 * Float64(nc), y0; text = leg_l[idx], align = (:left, :center), fontsize = FIG_STYLE.legend_fs, color = FIG_STYLE.text)
+    end
+
+    for r in (1, 6, 11)
+        rowsize!(fig.layout, r, Fixed(FIG_STYLE.title_h))
+        rowsize!(fig.layout, r + 1, Fixed(FIG_STYLE.subtitle_h))
+        rowsize!(fig.layout, r + 2, Fixed(FIG_STYLE.header_gap))
+    end
+    rowsize!(fig.layout, 5, Fixed(FIG_STYLE.panel_row_gap))
+    rowsize!(fig.layout, 10, Fixed(FIG_STYLE.panel_row_gap))
     rowgap!(fig.layout, FIG_STYLE.row_gap)
-    colgap!(fig.layout, 20)
+    colgap!(fig.layout, FIG_STYLE.col_gap)
     fig
 end
 
@@ -613,6 +848,11 @@ let
     end
     poly!(axA, fan_pts; color = (FIG_STYLE.gray_light, 0.38), strokewidth = 0)
     ph_mat = decode_mat12(d.ph_hu)
+    for j in 1:size(ph_mat, 2), i in 1:size(ph_mat, 1)
+        if ph_mat[i, j] <= -900.0
+            ph_mat[i, j] = NaN
+        end
+    end
     xs_ph = Float64[-17.5 + 35.0 * Float64(i - 1) / 127.0 for i in 1:128]
     heatmap!(axA, xs_ph, xs_ph, ph_mat; colormap = :grays, colorrange = (-300.0, 600.0))
     lines!(axA, arc_x, arc_y; color = FIG_STYLE.gray_dark, linewidth = 9.0)
@@ -819,35 +1059,63 @@ md"""
 # ╔═╡ 2b010004-2000-4000-8000-000000000001
 let
     d = SEC2B_DATA
-    bk = clamp(Int(sec2_bin), 1, 4)
-    vp = bk == 1 ? d.vp1 : bk == 2 ? d.vp2 : bk == 3 ? d.vp3 : d.vp4
+    k_sel = clamp(Int(sec2_bin), 1, 4)
+    col = clamp(Int(sec2_ray_col), 1, d.nc)
+    vp = k_sel == 1 ? d.vp1 : k_sel == 2 ? d.vp2 : k_sel == 3 ? d.vp3 : d.vp4
     cnts = decode_vec(vp.counts)
     rats = decode_vec(vp.ratio)
-    bcol = bin_color(bk)
+    bcol = bin_color(k_sel)
 
     y1_1 = decode_vec(d.y1_b1); y1_2 = decode_vec(d.y1_b2); y1_3 = decode_vec(d.y1_b3); y1_4 = decode_vec(d.y1_b4)
     y0_1 = decode_vec(d.y0_b1); y0_2 = decode_vec(d.y0_b2); y0_3 = decode_vec(d.y0_b3); y0_4 = decode_vec(d.y0_b4)
     n_p = length(y1_1)
-    xs_p = Float64[Float64(299 + i) for i in 1:n_p]
-    T_noisy = Float64[y1_1[i] + y1_2[i] + y1_3[i] + y1_4[i] for i in 1:n_p]
-    T_true  = Float64[y0_1[i] + y0_2[i] + y0_3[i] + y0_4[i] for i in 1:n_p]
-    yb_n = bk == 1 ? y1_1 : bk == 2 ? y1_2 : bk == 3 ? y1_3 : y1_4
-    yb_t = bk == 1 ? y0_1 : bk == 2 ? y0_2 : bk == 3 ? y0_3 : y0_4
-    p_noisy = Float64[yb_n[i] / max(T_noisy[i], 1.0) for i in 1:n_p]
-    p_true  = Float64[yb_t[i] / max(T_true[i], 1.0) for i in 1:n_p]
+    cols = Float64[1.0 + 2.0 * Float64(i - 1) for i in 1:n_p]
+    T1 = Float64[y1_1[i] + y1_2[i] + y1_3[i] + y1_4[i] for i in 1:n_p]
+    T0 = Float64[y0_1[i] + y0_2[i] + y0_3[i] + y0_4[i] for i in 1:n_p]
 
-    fig = Figure(size = (1460, 660), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
+    y1_all = (y1_1, y1_2, y1_3, y1_4)
+    y0_all = (y0_1, y0_2, y0_3, y0_4)
+    idx_col = clamp(div(col - 1, 2) + 1, 1, n_p)
+    T0_col = max(T0[idx_col], 1.0)
+    p_sel = Float64[y0_1[idx_col] / T0_col, y0_2[idx_col] / T0_col, y0_3[idx_col] / T0_col, y0_4[idx_col] / T0_col]
 
-    # Panel A: Empirical Var[Y]/lambda vs. expected count (Eq. 3).
+    # Deterministic 600-ray Poisson scatter proof for Eq. (5) E[Y_ik | T_i] = T_i * p_ik.
+    n_sim = 600
+    lam_base = max(T0[idx_col], 80.0)
+    T_sim = Vector{Float64}(undef, n_sim)
+    Y1_sim = Vector{Float64}(undef, n_sim)
+    Y2_sim = Vector{Float64}(undef, n_sim)
+    Y3_sim = Vector{Float64}(undef, n_sim)
+    Y4_sim = Vector{Float64}(undef, n_sim)
+    st = UInt64(20260409)
+    for i in 1:n_sim
+        st, u = lcg_next(st)
+        lam_i = lam_base * (0.25 + 1.50 * u)
+        st, v1 = sample_poisson(st, lam_i * p_sel[1])
+        st, v2 = sample_poisson(st, lam_i * p_sel[2])
+        st, v3 = sample_poisson(st, lam_i * p_sel[3])
+        st, v4 = sample_poisson(st, lam_i * p_sel[4])
+        Y1_sim[i] = v1; Y2_sim[i] = v2; Y3_sim[i] = v3; Y4_sim[i] = v4
+        T_sim[i] = v1 + v2 + v3 + v4
+    end
+    Y_sims = (Y1_sim, Y2_sim, Y3_sim, Y4_sim)
+
+    x_lo = 180.0
+    x_hi = Float64(d.nc - 180)
+
+    fig = Figure(size = (1460, 1260), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
+
+    # Panel A: Real scanner variance model Var[Y]/lambda = D_k (1 + s_k^2 / lambda) (Eq. 3).
     add_panel_header!(
         fig, 1, 1,
-        @sprintf("A. Noise Scale D_%d (Eq. 3)", bk),
-        @sprintf("Air-Ray Scale D_%d = %.2f (Ideal Poisson = 1.0)", bk, vp.D_air),
+        "A. Real Scanner Noise (Eq. 3)",
+        @sprintf("Bin %d: Scaling D = %.2f, Scatter s = %.1f", k_sel, vp.D_fit, vp.s_fit),
     )
     axA = Axis(
         fig[4, 1];
-        xlabel = "Expected Photons λ (Log Scale)", ylabel = "Variance / Expected Count",
+        xlabel = "Expected Photons (Log Scale)", ylabel = "Variance / Expected Count",
         xscale = log10,
+        xticks = ([10.0, 30.0, 100.0, 300.0, 1000.0, 3000.0], ["10", "30", "100", "300", "1k", "3k"]),
         xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
         xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
         xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
@@ -855,39 +1123,41 @@ let
         spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
         xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
     )
-    xlo = max(minimum(cnts) * 0.8, 5.0)
-    xhi = maximum(cnts) * 1.2
-    xfit = Float64[exp10(log10(xlo) + (log10(xhi) - log10(xlo)) * Float64(j) / 80.0) for j in 0:80]
-    yfit = Float64[vp.D_fit * (1.0 + (vp.s_fit * vp.s_fit) / x) for x in xfit]
-    hlines!(axA, 1.0; color = FIG_STYLE.muted, linestyle = :dot, linewidth = 2.4)
-    hlines!(axA, vp.D_air; color = FIG_STYLE.text, linestyle = :dash, linewidth = 2.6)
-    lines!(axA, xfit, yfit; color = bcol, linewidth = 3.2)
-    scatter!(axA, cnts, rats; color = bcol, markersize = 11)
-    ylo_a = min(0.85, minimum(rats) - 0.1)
-    yhi_a = max(maximum(rats), maximum(yfit), 1.35) + 0.35
+    λ_lo = max(minimum(cnts) * 0.80, 5.0)
+    λ_hi = maximum(cnts) * 1.20
+    λ_curve = Float64[exp10(log10(λ_lo) + (log10(λ_hi) - log10(λ_lo)) * Float64(j) / 199.0) for j in 0:199]
+    model_curve = Float64[vp.D_fit * (1.0 + (vp.s_fit * vp.s_fit) / x) for x in λ_curve]
+    yA_top = min(max(maximum(rats) * 1.45, vp.D_fit * 2.2), 6.0)
+    hlines!(axA, 1.0; color = FIG_STYLE.muted, linestyle = :dash, linewidth = 2.2)
+    lines!(axA, λ_curve, model_curve; color = FIG_STYLE.text, linewidth = 3.2)
+    scatter!(axA, cnts, rats; color = bcol, markersize = 14)
+    x_p0 = exp10(log10(λ_lo) + 0.36 * (log10(λ_hi) - log10(λ_lo)))
+    x_p1 = exp10(log10(λ_lo) + 0.98 * (log10(λ_hi) - log10(λ_lo)))
     draw_legend_pill!(
-        axA, exp10(log10(xlo) + 0.35 * (log10(xhi) - log10(xlo))), xhi * 0.96,
-        ylo_a + 0.60 * (yhi_a - ylo_a), yhi_a - 0.03 * (yhi_a - ylo_a),
+        axA, x_p0, x_p1, 0.65 * yA_top, 0.96 * yA_top,
         LegendEntry[
-            le_dot("Measured Scan", bcol),
-            le_line("Eq. (3) Fit", bcol; lw = 3.2),
-            le_line("Air-Ray D_k", FIG_STYLE.text; style = 1, lw = 2.6),
-            le_line("Ideal Poisson (1.0)", FIG_STYLE.muted; style = 2, lw = 2.4),
+            le_dot(@sprintf("Measured Scan (Bin %d)", k_sel), bcol),
+            le_line("Eq. (3) Fitted Model", FIG_STYLE.text; lw = 3.2),
+            le_line("Ideal Counting (1.0)", FIG_STYLE.muted; style = 1, lw = 2.2),
         ];
-        ncols = 1, xlog = true, fontsize = 18,
+        ncols = 1, xlog = true, fontsize = 17,
     )
-    xlims!(axA, xlo, xhi)
-    ylims!(axA, ylo_a, yhi_a)
+    x_i0 = exp10(log10(λ_lo) + 0.28 * (log10(λ_hi) - log10(λ_lo)))
+    x_i1 = exp10(log10(λ_lo) + 0.98 * (log10(λ_hi) - log10(λ_lo)))
+    x_im = exp10(0.5 * (log10(x_i0) + log10(x_i1)))
+    draw_pill_box!(axA, x_i0, x_i1, 0.08 * yA_top, 0.34 * yA_top)
+    text!(axA, x_im, 0.27 * yA_top; text = "Air Scaling D Across All Bins", align = (:center, :center), fontsize = 17, font = :bold, color = FIG_STYLE.text)
+    text!(axA, x_im, 0.15 * yA_top; text = @sprintf("B1 %.2f · B2 %.2f · B3 %.2f · B4 %.2f", d.D_air[1], d.D_air[2], d.D_air[3], d.D_air[4]), align = (:center, :center), fontsize = 16, color = FIG_STYLE.subtitle)
+    xlims!(axA, λ_lo, λ_hi)
+    ylims!(axA, 0.0, yA_top)
 
-    # Panel B: Energy share p_ik = y_ik / T_i across the phantom (Eqs. 4-5).
-    add_panel_header!(
-        fig, 1, 2,
-        @sprintf("B. Bin %d Energy Share p_%d (Eqs. 4-5)", bk, bk),
-        "Smooth Across Tissue, Jumps Cleanly at Iodine Rods",
-    )
+    # Panel B: Sharp Total Photons T_i vs. single energy bins (Eq. 4 Part 1, log scale).
+    add_panel_header!(fig, 1, 2, "B. Sharp Total Signal (Eq. 4)", "Total of 4 Bins (Black) vs. Single Bins")
     axB = Axis(
         fig[4, 2];
-        xlabel = "Detector Position Across Phantom", ylabel = "Energy Share p_ik",
+        xlabel = "Detector Position (Center Row)", ylabel = "Photons per Ray (Log Scale)",
+        yscale = log10,
+        yticks = ([10.0, 100.0, 1000.0, 10000.0], ["10", "100", "1,000", "10,000"]),
         xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
         xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
         xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
@@ -895,24 +1165,100 @@ let
         spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
         xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
     )
-    lines!(axB, xs_p, p_noisy; color = (bcol, 0.55), linewidth = 1.6)
-    lines!(axB, xs_p, p_true; color = FIG_STYLE.text, linewidth = 2.8)
-    yB_lo = max(0.0, minimum(p_noisy) - 0.03)
-    yB_hi = maximum(p_noisy) + 0.10
+    for k in 1:4
+        yk = Float64[max(y1_all[k][i], 1.0) for i in 1:n_p]
+        lines!(axB, cols, yk; color = (bin_color(k), 0.48), linewidth = 1.6)
+    end
+    T1_cl = Float64[max(T1[i], 1.0) for i in 1:n_p]
+    lines!(axB, cols, T1_cl; color = FIG_STYLE.text, linewidth = 3.2)
+    vlines!(axB, Float64(col); color = FIG_STYLE.ray, linestyle = :dash, linewidth = 2.8)
+    yB_hi = max(maximum(T1) * 5.0, 45000.0)
     draw_legend_pill!(
-        axB, 320.0, 760.0, yB_hi - 0.25 * (yB_hi - yB_lo), yB_hi - 0.02 * (yB_hi - yB_lo),
+        axB, x_lo + 0.08 * (x_hi - x_lo), x_hi - 0.08 * (x_hi - x_lo), 0.13 * yB_hi, 0.84 * yB_hi,
         LegendEntry[
-            le_line("Noisy Bin Share", bcol; alpha = 0.75, lw = 2.6),
-            le_line("Noise-Free Truth", FIG_STYLE.text; lw = 2.8),
+            le_line("Total Photons (Tᵢ)", FIG_STYLE.text; lw = 3.2),
+            le_line("Single Energy Bins", FIG_STYLE.bin2; lw = 2.6),
+            le_line("Your Chosen Ray", FIG_STYLE.ray; style = 1, lw = 2.8),
         ];
-        ncols = 1, fontsize = 18,
+        ncols = 2, ylog = true, fontsize = 17,
     )
-    xlims!(axB, 300.0, 1076.0)
-    ylims!(axB, yB_lo, yB_hi)
+    xlims!(axB, x_lo, x_hi)
+    ylims!(axB, 5.0, yB_hi)
 
-    rowsize!(fig.layout, 1, Fixed(FIG_STYLE.title_h))
-    rowsize!(fig.layout, 2, Fixed(FIG_STYLE.subtitle_h))
-    rowsize!(fig.layout, 3, Fixed(FIG_STYLE.header_gap))
+    # Panel C: Smooth Energy Shares p_ik across the phantom (Eq. 4 Part 2).
+    add_panel_header!(fig, 6, 1, "C. Smooth Energy Shares (Eq. 4)", "Noisy Single Rays (Faint) vs. Smooth Truth (Bold)")
+    axC = Axis(
+        fig[9, 1];
+        xlabel = "Detector Position (Center Row)", ylabel = "Share of Photons (%)",
+        yticks = [0.0, 20.0, 40.0, 60.0, 80.0],
+        xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
+        xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
+        xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
+        xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
+        spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
+        xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+    )
+    for k in 1:4
+        pk1 = Float64[100.0 * y1_all[k][i] / max(T1[i], 1.0) for i in 1:n_p]
+        pk0 = Float64[100.0 * y0_all[k][i] / max(T0[i], 1.0) for i in 1:n_p]
+        lines!(axC, cols, pk1; color = (bin_color(k), 0.30), linewidth = 1.4)
+        lines!(axC, cols, pk0; color = bin_color(k), linewidth = 3.2)
+    end
+    vlines!(axC, Float64(col); color = FIG_STYLE.ray, linestyle = :dash, linewidth = 2.8)
+    draw_legend_pill!(
+        axC, x_lo + 0.04 * (x_hi - x_lo), x_hi - 0.04 * (x_hi - x_lo), 67.0, 85.0,
+        LegendEntry[
+            le_line("True Smooth Share (pᵢₖ)", FIG_STYLE.bin3; lw = 3.4),
+            le_line("Noisy Single Rays", FIG_STYLE.bin2; alpha = 0.45, lw = 2.0),
+            le_line("Your Chosen Ray", FIG_STYLE.ray; style = 1, lw = 2.8),
+        ];
+        ncols = 2, fontsize = 17,
+    )
+    xlims!(axC, x_lo, x_hi)
+    ylims!(axC, 0.0, 88.0)
+
+    # Panel D: Visual proof of Eq. (5) E[Y_ik | T_i] = T_i * p_ik.
+    add_panel_header!(fig, 6, 2, "D. Count = Total x Share (Eq. 5)", "Each Bin Follows a Straight Line (Slope = Share)")
+    axD = Axis(
+        fig[9, 2];
+        xlabel = "Total Photons in Ray (Tᵢ)", ylabel = "Photons in Single Bin (Yᵢₖ)",
+        xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
+        xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
+        xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
+        xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
+        spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
+        xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+    )
+    t_sim_max = maximum(T_sim) * 1.06
+    y_sim_max = max(maximum(Y1_sim), maximum(Y2_sim), maximum(Y3_sim), maximum(Y4_sim)) * 1.18
+    for k in 1:4
+        scatter!(axD, T_sim, Y_sims[k]; color = (bin_color(k), 0.32), markersize = 10)
+        lines!(axD, [0.0, t_sim_max], [0.0, t_sim_max * p_sel[k]]; color = bin_color(k), linewidth = 3.2)
+    end
+    draw_pill_box!(axD, 0.03 * t_sim_max, 0.52 * t_sim_max, 0.54 * y_sim_max, 0.96 * y_sim_max)
+    text!(axD, 0.06 * t_sim_max, 0.90 * y_sim_max; text = "Chosen Ray Slopes (pᵢₖ):", align = (:left, :center), fontsize = 18, font = :bold, color = FIG_STYLE.text)
+    # Sort the 4 bin indices descending by p_sel[k] (fixed 4-element sort, zero Any).
+    ord = [1, 2, 3, 4]
+    for a in 1:3, b in (a + 1):4
+        if p_sel[ord[b]] > p_sel[ord[a]]
+            tmp = ord[a]; ord[a] = ord[b]; ord[b] = tmp
+        end
+    end
+    for r_i in 1:4
+        k = ord[r_i]
+        y_row = (0.81 - 0.075 * Float64(r_i - 1)) * y_sim_max
+        lines!(axD, [0.06 * t_sim_max, 0.13 * t_sim_max], [y_row, y_row]; color = bin_color(k), linewidth = 3.5)
+        text!(axD, 0.15 * t_sim_max, y_row; text = @sprintf("Bin %d: %.1f%%", k, 100.0 * p_sel[k]), align = (:left, :center), fontsize = 18, font = :bold, color = bin_color(k))
+    end
+    xlims!(axD, 0.0, t_sim_max)
+    ylims!(axD, 0.0, y_sim_max)
+
+    for r in (1, 6)
+        rowsize!(fig.layout, r, Fixed(FIG_STYLE.title_h))
+        rowsize!(fig.layout, r + 1, Fixed(FIG_STYLE.subtitle_h))
+        rowsize!(fig.layout, r + 2, Fixed(FIG_STYLE.header_gap))
+    end
+    rowsize!(fig.layout, 5, Fixed(FIG_STYLE.panel_row_gap))
     rowgap!(fig.layout, FIG_STYLE.row_gap)
     colgap!(fig.layout, FIG_STYLE.col_gap)
     fig
@@ -922,13 +1268,14 @@ end
 md"""
 ### Step-by-Step Guide to Figure 2B (Reading Eqs. 3–5 Visually)
 
-1. **Panel A: Real Detector Noise Scale ``D_k`` (Eq. 3).**
-   For the energy bin selected above, the dots plot empirical ``\operatorname{Var}[Y]/\lambda`` against expected photon count ``\lambda`` across the full scan:
-   - The dotted line at **`1.0`** is ideal pure Poisson counting.
-   - The dashed black line is **`D_k` measured directly from empty outer air rays** (the single constant our chain divides by to bring every bin onto a common photon-equivalent scale).
-   - The colored **Eq. (3)** curve captures the gentle low-count uptick from subtracted scatter and electronic noise.
-2. **Panel B: Smooth Energy Shares ``p_{ik} = y_{ik} / T_i`` (Eqs. 4–5).**
-   Dividing each bin by the strictly positive total photons ``T_i`` separates smooth material composition (``p_{ik}``) from fine geometric attenuation (``T_i``). Notice how flat ``p_{ik}`` stays inside water and how sharply it steps across the iodinated and calcified rods!
+1. **Panel A: Real Scanner Noise vs. Ideal Counting (Eq. 3).**
+   The dots plot the measured variance-to-mean ratio across the entire scan for your selected bin, and the bold black curve fits Eq. (3) (``\operatorname{Var}[Y]/\lambda = D_k(1 + s_k^2/\lambda)``). At high counts (right), the curve flattens onto the air-ray scale factor ``D_k``; in dark rays (left), subtracted scatter adds a gentle upward bend ``s_k^2/\lambda``. The bottom pill lists ``D_k`` across all four bins.
+2. **Panel B: Sharp Total Signal ``T_i`` (Eq. 4, Part 1).**
+   Summing all four bins produces the bold black **Total Photons ``T_i``** curve, which stays strictly positive everywhere across the phantom and carries crisp anatomical edges at far higher signal-to-noise than any individual bin.
+3. **Panel C: Smooth Energy Shares ``p_{ik} = y_{ik} / T_i`` (Eq. 4, Part 2).**
+   Faint curves show single noisy rays; bold curves show the noise-free truth. Notice how smoothly ``p_{ik}`` varies inside solid water and how cleanly it steps across the iodinated and calcified rods.
+4. **Panel D: Visual Proof of Eq. (5) (Count = Total × Share).**
+   Holding your chosen ray's material split ``p_{ik}`` fixed while varying total photons ``T_i``, each bin's noisy count ``Y_{ik}`` falls tightly along a straight line through the origin with slope equal to its energy share ``p_{ik}``.
 """
 
 # ╔═╡ 2b010006-2000-4000-8000-000000000001
@@ -969,45 +1316,55 @@ md"""
 let
     d = SEC3_DATA
     W = Int(sec3_width)
-    T_n = decode_vec(d.T_noisy)
-    T_t = decode_vec(d.T_true)
-    y4_n = decode_vec(d.y4_noisy)
-    y4_t = decode_vec(d.y4_true)
-    n = length(T_n)
-    cols = Float64[Float64(d.c_start + i - 1) for i in 1:n]
+    xn1 = decode_vec(d.xn1); xn2 = decode_vec(d.xn2); xn3 = decode_vec(d.xn3); xn4 = decode_vec(d.xn4)
+    xt1 = decode_vec(d.xt1); xt2 = decode_vec(d.xt2); xt3 = decode_vec(d.xt3); xt4 = decode_vec(d.xt4)
+    n = length(xn1)
 
-    # Classical HYPR-LR (Eqs. 6-11): uniform box smoothing of y4 and T, then ratio * T_n.
-    L_y4 = box_smooth(y4_n, W)
-    L_T  = box_smooth(T_n, W)
-    rat_raw = Float64[y4_n[i] / max(T_n[i], 1.0) for i in 1:n]
-    rat_tru = Float64[y4_t[i] / max(T_t[i], 1.0) for i in 1:n]
-    rat_box = Float64[L_y4[i] / max(L_T[i], 1.0) for i in 1:n]
-    y4_hypr = Float64[T_n[i] * rat_box[i] for i in 1:n]
+    # Eq. (6): equal-weight composite (w_k = 1/4).
+    xc_noisy = Float64[0.25 * (xn1[i] + xn2[i] + xn3[i] + xn4[i]) for i in 1:n]
+    xc_true  = Float64[0.25 * (xt1[i] + xt2[i] + xt3[i] + xt4[i]) for i in 1:n]
 
-    # Zoom region across two sharp iodine rods (indices 110..330 -> channels 360..580).
-    z_lo = 110; z_hi = 330
-    cz = cols[z_lo:z_hi]
+    L_xc = box_smooth(xc_noisy, W)
+    L_x1 = box_smooth(xn1, W); L_x2 = box_smooth(xn2, W); L_x3 = box_smooth(xn3, W); L_x4 = box_smooth(xn4, W)
 
-    # Synthetic air-edge attenuation blow-up demonstration (Weakness 2: division by near-zero composite!).
-    n_air = 120
-    xa = Float64[Float64(i) for i in 1:n_air]
-    xc_air = Float64[i < 55 ? 0.002 + 0.004 * sin(0.7 * Float64(i)) : 0.22 + 0.006 * cos(0.9 * Float64(i)) for i in 1:n_air]
-    xk_air = Float64[i < 55 ? 0.002 + 0.008 * cos(1.3 * Float64(i)) : 0.26 + 0.012 * sin(1.1 * Float64(i)) for i in 1:n_air]
-    L_xc = box_smooth(xc_air, min(W, 15))
-    L_xk = box_smooth(xk_air, min(W, 15))
-    blow = Float64[clamp(L_xk[i] / (abs(L_xc[i]) < 0.0015 ? 0.0015 : L_xc[i]), -6.0, 12.0) for i in 1:n_air]
+    # Eq. (7): classical ratio HYPR-LR estimate for every channel k = 1..4.
+    r1 = Float64[abs(L_xc[i]) < 1.0e-12 ? NaN : L_x1[i] / L_xc[i] for i in 1:n]
+    r2 = Float64[abs(L_xc[i]) < 1.0e-12 ? NaN : L_x2[i] / L_xc[i] for i in 1:n]
+    r3 = Float64[abs(L_xc[i]) < 1.0e-12 ? NaN : L_x3[i] / L_xc[i] for i in 1:n]
+    r4 = Float64[abs(L_xc[i]) < 1.0e-12 ? NaN : L_x4[i] / L_xc[i] for i in 1:n]
+    xh4 = Float64[xc_noisy[i] * r4[i] for i in 1:n]
 
-    fig = Figure(size = (1460, 660), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
+    # Eq. (11) check inside phantom body (ch 300..680 -> idx 151..531).
+    eq11_max_err = 0.0
+    for i in 151:n
+        rec = 0.25 * xc_noisy[i] * (r1[i] + r2[i] + r3[i] + r4[i])
+        err = abs(rec - xc_noisy[i])
+        if err > eq11_max_err
+            eq11_max_err = err
+        end
+    end
 
-    # Panel A: Weakness 1 — Uniform box smears Bin 4 share across sharp rod edges.
-    add_panel_header!(
-        fig, 1, 1,
-        @sprintf("A. Weakness 1: Edge Smearing (W = %d)", W),
-        "Wide Uniform Box Rounds Sharp Rod Dips in Bin 4",
-    )
+    # Index ranges (d.c_start == 150):
+    # Panel A: ch 180..680 -> idx 31..531
+    # Panel B: ch 280..680 -> idx 131..531
+    # Panel C: ch 385..495 -> idx 236..346
+    # Panel D: ch 150..275 -> idx 1..126
+    cols_left = Float64[Float64(179 + k) for k in 1:501]
+    cols_body = Float64[Float64(279 + k) for k in 1:401]
+    cols_zoom = Float64[Float64(384 + k) for k in 1:111]
+    cols_air  = Float64[Float64(149 + k) for k in 1:126]
+
+    raw_ratio4  = Float64[xn4[130 + k] / xc_noisy[130 + k] for k in 1:401]
+    true_ratio4 = Float64[xt4[130 + k] / xc_true[130 + k]  for k in 1:401]
+    hypr_ratio4 = Float64[r4[130 + k] for k in 1:401]
+
+    fig = Figure(size = (1460, 1260), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
+
+    # Panel A: The 4 noisy bins and their composite x_c (Eq. 6).
+    add_panel_header!(fig, 1, 1, "A. Four Bins & Composite (Eq. 6)", "Averaging All 4 Bins Makes One Cleaner Guide")
     axA = Axis(
         fig[4, 1];
-        xlabel = "Detector Channel Across Rods", ylabel = "Bin 4 Share (y₄ / T)",
+        xlabel = "Detector Position (Air to Center)", ylabel = "Measured Attenuation",
         xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
         xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
         xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
@@ -1015,32 +1372,28 @@ let
         spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
         xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
     )
-    lines!(axA, cz, rat_raw[z_lo:z_hi]; color = (FIG_STYLE.muted, 0.55), linewidth = 1.5)
-    lines!(axA, cz, rat_box[z_lo:z_hi]; color = FIG_STYLE.danger, linewidth = 3.4)
-    lines!(axA, cz, rat_tru[z_lo:z_hi]; color = FIG_STYLE.text, linewidth = 2.6)
-    rlo = minimum(rat_raw[z_lo:z_hi]) - 0.02
-    rhi = maximum(rat_raw[z_lo:z_hi]) + 0.08
+    lines!(axA, cols_left, xn1[31:531]; color = (FIG_STYLE.bin1, 0.42), linewidth = 1.6)
+    lines!(axA, cols_left, xn2[31:531]; color = (FIG_STYLE.bin2, 0.42), linewidth = 1.6)
+    lines!(axA, cols_left, xn3[31:531]; color = (FIG_STYLE.bin3, 0.42), linewidth = 1.6)
+    lines!(axA, cols_left, xn4[31:531]; color = (FIG_STYLE.bin4, 0.42), linewidth = 1.6)
+    lines!(axA, cols_left, xc_noisy[31:531]; color = FIG_STYLE.text, linewidth = 3.0)
+    yA_hi = max(maximum(xn1[31:531]) * 1.24, 6.0)
     draw_legend_pill!(
-        axA, cz[1] + 5.0, cz[1] + 150.0, rhi - 0.30 * (rhi - rlo), rhi - 0.02 * (rhi - rlo),
+        axA, 192.0, 555.0, 0.77 * yA_hi, 0.97 * yA_hi,
         LegendEntry[
-            le_line("Raw Noisy", FIG_STYLE.muted; alpha = 0.75, lw = 2.2),
-            le_line("Uniform Box HYPR", FIG_STYLE.danger; lw = 3.4),
-            le_line("Noise-Free Truth", FIG_STYLE.text; lw = 2.6),
+            le_line("Composite (Mean of 4 Bins)", FIG_STYLE.text; lw = 3.0),
+            le_line("Individual Noisy Bins (1-4)", FIG_STYLE.bin2; lw = 2.6),
         ];
         ncols = 1, fontsize = 18,
     )
-    xlims!(axA, cz[1], cz[end])
-    ylims!(axA, rlo, rhi)
+    xlims!(axA, 180.0, 680.0)
+    ylims!(axA, -0.2, yA_hi)
 
-    # Panel B: Weakness 2 — Ratio explodes where composite attenuation approaches zero (air/lung).
-    add_panel_header!(
-        fig, 1, 2,
-        "B. Weakness 2: Near-Zero Ratio Blow-Up",
-        "Dividing by L[x_c] Explodes in Air/Lung (x_c ≈ 0)",
-    )
+    # Panel B: Smooth Ratio Estimate L[x_4]/L[x_c] vs. true ratio a_4 (Eqs. 7-9).
+    add_panel_header!(fig, 1, 2, "B. Smooth Ratio Estimate (Eqs. 7-9)", @sprintf("Uniform Box Width = %d (Watch Rod Dips Round Off)", W))
     axB = Axis(
         fig[4, 2];
-        xlabel = "Position (Air Left -> Tissue Right)", ylabel = "Weighting Ratio L[x_k] / L[x_c]",
+        xlabel = "Detector Position (Inside Body)", ylabel = "Bin 4 / Composite Ratio",
         xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
         xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
         xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
@@ -1048,24 +1401,90 @@ let
         spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
         xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
     )
-    vspan!(axB, 1.0, 55.0; color = (FIG_STYLE.danger, 0.08))
-    vlines!(axB, 55.0; color = FIG_STYLE.muted, linestyle = :dash, linewidth = 2.0)
-    hlines!(axB, 1.18; color = FIG_STYLE.text, linestyle = :dot, linewidth = 2.2)
-    lines!(axB, xa, blow; color = FIG_STYLE.danger, linewidth = 3.0)
+    lines!(axB, cols_body, raw_ratio4; color = (FIG_STYLE.muted, 0.55), linewidth = 1.4)
+    lines!(axB, cols_body, true_ratio4; color = FIG_STYLE.text, linewidth = 2.8)
+    lines!(axB, cols_body, hypr_ratio4; color = FIG_STYLE.proposed, linewidth = 3.2)
+    r_lo = minimum(true_ratio4) - 0.045
+    r_hi = maximum(true_ratio4) + 0.085
     draw_legend_pill!(
-        axB, 60.0, 118.0, 7.2, 11.4,
+        axB, 292.0, 668.0, r_lo + 0.72 * (r_hi - r_lo), r_lo + 0.97 * (r_hi - r_lo),
         LegendEntry[
-            le_line("Ratio L[x_k]/L[x_c]", FIG_STYLE.danger; lw = 3.0),
-            le_line("Stable Tissue Ratio", FIG_STYLE.text; style = 2, lw = 2.2),
+            le_line("HYPR-LR Ratio", FIG_STYLE.proposed; lw = 3.2),
+            le_line("True Ratio (a₄)", FIG_STYLE.text; lw = 2.8),
+            le_line("Raw Noisy Ratio (Bin 4 / Comp.)", FIG_STYLE.muted; alpha = 0.75, lw = 2.2),
         ];
-        ncols = 1, fontsize = 18,
+        ncols = 2, fontsize = 17,
     )
-    xlims!(axB, 1.0, 120.0)
-    ylims!(axB, -5.0, 12.2)
+    xlims!(axB, 280.0, 680.0)
+    ylims!(axB, r_lo, r_hi)
 
-    rowsize!(fig.layout, 1, Fixed(FIG_STYLE.title_h))
-    rowsize!(fig.layout, 2, Fixed(FIG_STYLE.subtitle_h))
-    rowsize!(fig.layout, 3, Fixed(FIG_STYLE.header_gap))
+    # Panel C: HYPR-LR keeps sharp rod edge while plain blurring smears it (Eqs. 7, 10, 11).
+    add_panel_header!(fig, 6, 1, "C. Shape Edges Kept (Eqs. 10-11)", @sprintf("Rod Edge Zoom (Eq. 11 Error = %.1e)", eq11_max_err))
+    axC = Axis(
+        fig[9, 1];
+        xlabel = "Detector Position (Sharp Rod Edge)", ylabel = "Bin 4 Attenuation",
+        xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
+        xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
+        xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
+        xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
+        spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
+        xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+    )
+    lines!(axC, cols_zoom, xn4[236:346]; color = (FIG_STYLE.muted, 0.55), linewidth = 1.6)
+    lines!(axC, cols_zoom, L_x4[236:346]; color = FIG_STYLE.gray_dark, linestyle = :dash, linewidth = 3.2)
+    lines!(axC, cols_zoom, xh4[236:346]; color = FIG_STYLE.proposed, linewidth = 3.4)
+    lines!(axC, cols_zoom, xt4[236:346]; color = FIG_STYLE.text, linewidth = 2.0)
+    yC_lo = minimum(xt4[236:346]) - 0.35
+    yC_hi = maximum(xt4[236:346]) + 1.05
+    draw_legend_pill!(
+        axC, 389.0, 491.0, yC_lo + 0.73 * (yC_hi - yC_lo), yC_lo + 0.97 * (yC_hi - yC_lo),
+        LegendEntry[
+            le_line("HYPR-LR (Sharp)", FIG_STYLE.proposed; lw = 3.4),
+            le_line("Noise-Free Truth", FIG_STYLE.text; lw = 2.4),
+            le_line("Plain Blur (Smeared)", FIG_STYLE.gray_dark; style = 1, lw = 3.2),
+            le_line("Raw Noisy Bin 4", FIG_STYLE.muted; alpha = 0.75, lw = 2.2),
+        ];
+        ncols = 2, fontsize = 17,
+    )
+    xlims!(axC, 385.0, 495.0)
+    ylims!(axC, yC_lo, yC_hi)
+
+    # Panel D: Limitation! The HYPR-LR ratio L[x_4]/L[x_c] explodes whenever L[x_c] approaches zero in air.
+    add_panel_header!(fig, 6, 2, "D. Where Ratio Breaks: Near Zero", "Ratio L[Bin 4] / L[Comp.] Explodes in Air")
+    axD = Axis(
+        fig[9, 2];
+        xlabel = "Detector Position (Air to Body Edge)", ylabel = "Smoothed Ratio L[Bin 4] / L[Comp.]",
+        xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
+        xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
+        xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
+        xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
+        spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
+        xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+    )
+    vspan!(axD, 150.0, 236.0; color = (FIG_STYLE.danger, 0.08))
+    hlines!(axD, 0.90; color = FIG_STYLE.muted, linestyle = :dash, linewidth = 1.8)
+    yD_lo = -4.0; yD_hi = 6.0
+    ratio_air_disp = Float64[isnan(r4[k]) ? 0.0 : clamp(r4[k], yD_lo, yD_hi) for k in 1:126]
+    lines!(axD, cols_air, ratio_air_disp; color = FIG_STYLE.danger, linewidth = 2.8)
+    draw_legend_pill!(
+        axD, 153.0, 233.0, 3.75, 5.80,
+        LegendEntry[
+            le_line("Ratio Explodes in Air", FIG_STYLE.danger; lw = 2.8),
+            le_line("Calm Body Ratio (~0.9)", FIG_STYLE.muted; style = 1, lw = 2.0),
+        ];
+        ncols = 1, fontsize = 17,
+    )
+    draw_pill_box!(axD, 239.0, 273.0, -3.5, -1.6)
+    text!(axD, 256.0, -2.55; text = "Inside Body\nCalm (~0.9)", align = (:center, :center), fontsize = 17, font = :bold, color = FIG_STYLE.text)
+    xlims!(axD, 150.0, 275.0)
+    ylims!(axD, yD_lo, yD_hi)
+
+    for r in (1, 6)
+        rowsize!(fig.layout, r, Fixed(FIG_STYLE.title_h))
+        rowsize!(fig.layout, r + 1, Fixed(FIG_STYLE.subtitle_h))
+        rowsize!(fig.layout, r + 2, Fixed(FIG_STYLE.header_gap))
+    end
+    rowsize!(fig.layout, 5, Fixed(FIG_STYLE.panel_row_gap))
     rowgap!(fig.layout, FIG_STYLE.row_gap)
     colgap!(fig.layout, FIG_STYLE.col_gap)
     fig
@@ -1077,9 +1496,9 @@ md"""
 
 | Feature | Classical HYPR-LR (Johnson 2008; Leng 2011) | Our Generalized Local-Likelihood Chain (Sections 4 & 6) |
 |---|---|---|
-| **Core idea** | Multiply a sharp composite ``x_c`` by a smoothed channel ratio ``\mathcal{L}[x_k]/\mathcal{L}[x_c]`` | Preserves the exact sharp composite (`T_i` in projection, `M` in image) while smoothing only the spectral split |
-| **Weakness 1: Uniform averaging box** | Uses an **unweighted uniform box** ``\mathcal{L}`` (smears sharp Bin 4 rod dips in **Panel A** as width grows!) | Weights every neighbor automatically by statistical similarity in the composite (**Eqs. 15 & 25**), shutting off across edges! |
-| **Weakness 2: Division near zero** | Divides by ``\mathcal{L}[x_c]``, which **blows up in air and lung** (**Panel B**) | **Section 4** works on strictly positive photon counts (`T_i > 0`); **Section 6** uses an **additive** update on ``I_\perp`` that never divides by ``M``! |
+| **Core idea** | Multiply a sharp composite ``x_c`` (**Panel A**) by a smoothed channel ratio ``\mathcal{L}[x_k]/\mathcal{L}[x_c]`` (**Panel B**) to keep structural edges sharp (**Panel C**) | Preserves the exact sharp composite (`T_i` in projection, `M` in image) while smoothing only the spectral split |
+| **Weakness 1: Uniform averaging box** | Uses an **unweighted uniform box** ``\mathcal{L}`` (smears sharp Bin 4 rod dips in **Panel B** as box width grows!) | Weights every neighbor automatically by statistical similarity in the composite (**Eqs. 15 & 25**), shutting off across edges! |
+| **Weakness 2: Division near zero** | Divides by ``\mathcal{L}[x_c]``, which **blows up in air and lung** (**Panel D**) | **Section 4** works on strictly positive photon counts (`T_i > 0`); **Section 6** uses an **additive** update on ``I_\perp`` that never divides by ``M``! |
 | **Window width** | Hardcoded fixed box (e.g. `7 × 7`) | Fixed compact `3 × 3` same-parity patch in projection; **blind odd/even half-view risk** selects optimal width ``W`` automatically in image domain! |
 """
 
@@ -1136,112 +1555,198 @@ let
     yh1 = decode_vec(d.yh1); yh2 = decode_vec(d.yh2); yh3 = decode_vec(d.yh3); yh4 = decode_vec(d.yh4)
     yt1 = decode_vec(d.yt1); yt2 = decode_vec(d.yt2); yt3 = decode_vec(d.yt3); yt4 = decode_vec(d.yt4)
 
+    # Exact 3x3 same-parity neighborhood N_i: columns (col-1, col, col+1) x views (-2, 0, +2).
     Ti = T0[idx]
-    # 3x3 same-parity weight grid (dc in -1..1, dv in -1..1 -> m2, 0, p2).
-    w_grid = Matrix{Float64}(undef, 3, 3)
-    T_grid = Matrix{Float64}(undef, 3, 3)
+    T_patch = Matrix{Float64}(undef, 3, 3)
+    W_patch = Matrix{Float64}(undef, 3, 3)
     w_sum = 0.0
     for dc in -1:1
         ic = clamp(idx + dc, 1, length(T0))
-        T_grid[dc + 2, 1] = Tm2[ic]
-        T_grid[dc + 2, 2] = T0[ic]
-        T_grid[dc + 2, 3] = Tp2[ic]
+        T_patch[dc + 2, 1] = Tm2[ic]
+        T_patch[dc + 2, 2] = T0[ic]
+        T_patch[dc + 2, 3] = Tp2[ic]
         for jv in 1:3
-            Tj = T_grid[dc + 2, jv]
-            w = exp(-(Ti - Tj)^2 / (2.0 * max(Ti + Tj, 1.0)))
-            w_grid[dc + 2, jv] = w
+            Tj = T_patch[dc + 2, jv]
+            w = exp(-((Ti - Tj)^2) / max(2.0 * (Ti + Tj), 1.0e-9))
+            W_patch[dc + 2, jv] = w
             w_sum += w
         end
     end
 
-    fig = Figure(size = (1460, 1260), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
+    fig = Figure(size = (1460, 1880), fontsize = FIG_STYLE.base_fs, figure_padding = FIG_STYLE.figure_padding)
 
-    # Panel A: Real 3D Gammex 472 Phantom inside the CT Scanner with single orange chosen ray.
-    add_panel_header!(fig, 1, 1, "A. 3D Gammex Inside CT Scanner", @sprintf("Chosen Ray Channel %d (Active Row Only)", col))
-    axA = Axis3(fig[4, 1]; azimuth = 0.72, elevation = 0.42, perspectiveness = 0.25)
-    hidedecorations!(axA)
-    # 3D Gammex outer cylinder (radius 16.5 cm, height 10 cm)
-    nθ = 28
-    θc = Float64[2.0 * pi * Float64(i) / Float64(nθ) for i in 0:nθ]
-    Xc = Matrix{Float64}(undef, 2, nθ + 1)
-    Yc = Matrix{Float64}(undef, 2, nθ + 1)
-    Zc = Matrix{Float64}(undef, 2, nθ + 1)
-    for j in 1:(nθ + 1)
-        Xc[1, j] = 16.5 * cos(θc[j]); Xc[2, j] = 16.5 * cos(θc[j])
-        Yc[1, j] = 16.5 * sin(θc[j]); Yc[2, j] = 16.5 * sin(θc[j])
-        Zc[1, j] = -5.0;              Zc[2, j] = 5.0
-    end
-    surface!(axA, Xc, Yc, Zc; color = "#cbd5e1")
-    wireframe!(axA, Xc, Yc, Zc; color = "#94a3b8", linewidth = 0.5)
-    # Single chosen orange ray from X-ray tube to curved detector arc (active row z = 0)
-    sx = d.src_x * 0.45
-    sy = d.src_y * 0.45
-    γ_ray = (Float64(col) - d.col_c) * d.px_over_sad
-    rx = (d.src_x + d.sdd_cm * (cos(γ_ray) * d.d0_x + sin(γ_ray) * d.u0_x)) * 0.45
-    ry = (d.src_y + d.sdd_cm * (cos(γ_ray) * d.d0_y + sin(γ_ray) * d.u0_y)) * 0.45
-    # Curved detector arc (3 rows, active row bold dark)
-    n_arc = 28
-    ax_arc = Vector{Float64}(undef, n_arc)
-    ay_arc = Vector{Float64}(undef, n_arc)
-    for k in 1:n_arc
-        cf = 1.0 + 1375.0 * Float64(k - 1) / Float64(n_arc - 1)
-        γ = (cf - d.col_c) * d.px_over_sad
-        ax_arc[k] = (d.src_x + d.sdd_cm * (cos(γ) * d.d0_x + sin(γ) * d.u0_x)) * 0.45
-        ay_arc[k] = (d.src_y + d.sdd_cm * (cos(γ) * d.d0_y + sin(γ) * d.u0_y)) * 0.45
-    end
-    lines!(axA, ax_arc, ay_arc, fill(-2.2, n_arc); color = FIG_STYLE.gray_light, linewidth = 2.0)
-    lines!(axA, ax_arc, ay_arc, fill(0.0, n_arc);  color = FIG_STYLE.text, linewidth = 4.2)
-    lines!(axA, ax_arc, ay_arc, fill(2.2, n_arc);  color = FIG_STYLE.gray_light, linewidth = 2.0)
-    lines!(axA, [sx, rx], [sy, ry], [0.0, 0.0]; color = FIG_STYLE.ray, linewidth = 4.2)
-    scatter!(axA, [sx], [sy], [0.0]; color = FIG_STYLE.text, markersize = 16)
-    scatter!(axA, [rx], [ry], [0.0]; color = FIG_STYLE.ray, markersize = 14)
-
-    # Panel B: 2D 3x3 Same-Parity Weight Grid (Eq. 15).
-    add_panel_header!(
-        fig, 1, 2,
-        "B. 3×3 Same-Parity Weights (Eq. 15)",
-        @sprintf("Active Row Only | Effective Weight Sum = %.2f / 9", w_sum),
+    # =========================================================================
+    # Panel A: Real 3D Gammex 472 Phantom inside the CT Scanner (Single Chosen Ray!)
+    # =========================================================================
+    add_panel_header!(fig, 1, 1, "A. 3D Gammex Phantom & Scanner", "Drag to Rotate | Single Active Row")
+    axA_leg = Axis(
+        fig[3, 1];
+        bottomspinevisible = false, leftspinevisible = false,
+        topspinevisible = false, rightspinevisible = false,
     )
-    axB = Axis(
+    hidedecorations!(axA_leg)
+    draw_legend_pill!(
+        axA_leg, 0.01, 0.99, 0.04, 0.96,
+        LegendEntry[
+            le_line("Chosen Ray", FIG_STYLE.ray; lw = 4.0),
+            le_line("Active Row", FIG_STYLE.text; lw = 3.8),
+            le_dot("Iodine Rods", FIG_STYLE.iodine),
+            le_dot("Water Rods", FIG_STYLE.water),
+        ];
+        ncols = 2, fontsize = 19,
+    )
+    xlims!(axA_leg, 0.0, 1.0)
+    ylims!(axA_leg, 0.0, 1.0)
+
+    axA = Axis3(
+        fig[4, 1];
+        xlabel = "X (cm)", ylabel = "Y (cm)", zlabel = "Z (cm)",
+        zticks = ([-20.0, 0.0, 20.0], ["-20", "0", "+20"]),
+        limits = ((-68.0, 68.0), (-68.0, 68.0), (-26.0, 26.0)),
+        xlabelsize = 21, ylabelsize = 21, zlabelsize = 21,
+        xticklabelsize = 17, yticklabelsize = 17, zticklabelsize = 17,
+        azimuth = -0.88, elevation = 0.58,
+    )
+
+    # 1) Subtle gantry ring at z = 0 (radius 63 cm).
+    n_g = 96
+    gx = Float64[63.0 * cos(2.0 * pi * Float64(k - 1) / Float64(n_g - 1)) for k in 1:n_g]
+    gy = Float64[63.0 * sin(2.0 * pi * Float64(k - 1) / Float64(n_g - 1)) for k in 1:n_g]
+    lines!(axA, gx, gy, zeros(Float64, n_g); color = (FIG_STYLE.gray_light, 0.9), linewidth = 2.8)
+
+    # 2) REAL 3D Gammex 472 Phantom (solid outer disk + flush top-face caps for all 16 real rods!).
+    cylinder3d!(axA, 0.0, 0.0, 16.5, -5.5, 5.5, "#cbd5e1", "#e2e8f0", FIG_STYLE.gray_dark, 48)
+    outer_start = pi / 2.0 - pi / 8.0
+    outer_cols = ("#a855f7", "#a855f7", "#a855f7", "#a855f7", "#3b82f6", "#94a3b8", "#94a3b8", "#a855f7")
+    for i in 1:8
+        ang = outer_start - Float64(i - 1) * pi / 4.0
+        rod_cap3d!(axA, 10.5 * cos(ang), 10.5 * sin(ang), 1.55, 5.65, outer_cols[i], FIG_STYLE.text)
+    end
+    inner_start = pi / 2.0
+    inner_cols = ("#f8fafc", "#f8fafc", "#f8fafc", "#f8fafc", "#f8fafc", "#f8fafc", "#3b82f6", "#f8fafc")
+    for i in 1:8
+        ang = inner_start - Float64(i - 1) * pi / 4.0
+        rod_cap3d!(axA, 5.5 * cos(ang), 5.5 * sin(ang), 1.55, 5.65, inner_cols[i], FIG_STYLE.text)
+    end
+
+    # 3) Exact physical CT fan geometry: X-Ray Tube at (0, +61, 0), Curved 5-Row Detector at bottom arc.
+    R_src = 61.0
+    SDD_3d = 111.3
+    col_frac = (Float64(col) - Float64(d.nc + 1) / 2.0) / (Float64(d.nc) / 2.0)
+    γ_ray = clamp(col_frac * 0.43, -0.40, 0.40)
+
+    box3d!(axA, -7.5, 7.5, R_src - 4.0, R_src + 4.0, -4.5, 4.5, "#334155", "#1e293b", "#0f172a", 1.4)
+    scatter!(axA, [0.0], [R_src - 4.2], [0.0]; color = FIG_STYLE.ray, markersize = 14)
+
+    for γ_edge in (-0.44, 0.44)
+        pex = SDD_3d * sin(γ_edge)
+        pey = R_src - SDD_3d * cos(γ_edge)
+        lines!(axA, [0.0, pex], [R_src - 4.0, pey], [0.0, 0.0]; color = (FIG_STYLE.muted, 0.70), linestyle = :dash, linewidth = 1.6)
+    end
+
+    z_det_rows = (-12.0, -6.0, 0.0, 6.0, 12.0)
+    n_arc3 = 36
+    Xd = Matrix{Float64}(undef, n_arc3, 5)
+    Yd = Matrix{Float64}(undef, n_arc3, 5)
+    Zd = Matrix{Float64}(undef, n_arc3, 5)
+    for j in 1:5, i in 1:n_arc3
+        γ = -0.45 + 0.90 * Float64(i - 1) / Float64(n_arc3 - 1)
+        Xd[i, j] = SDD_3d * sin(γ)
+        Yd[i, j] = R_src - SDD_3d * cos(γ)
+        Zd[i, j] = z_det_rows[j]
+    end
+    surface!(axA, Xd, Yd, Zd; color = ("#cbd5e1", 0.52))
+    for j in 1:5
+        is_act = (j == 3)
+        lines!(axA, Xd[:, j], Yd[:, j], Zd[:, j]; color = is_act ? FIG_STYLE.text : FIG_STYLE.gray_dark, linewidth = is_act ? 4.4 : 1.4)
+    end
+    for r_i in 1:13
+        γ_rib = -0.45 + 0.90 * Float64(r_i - 1) / 12.0
+        rx_r = SDD_3d * sin(γ_rib)
+        ry_r = R_src - SDD_3d * cos(γ_rib)
+        lines!(axA, [rx_r, rx_r], [ry_r, ry_r], [-12.0, 12.0]; color = (FIG_STYLE.gray_dark, 0.52), linewidth = 1.1)
+    end
+
+    pdx = SDD_3d * sin(γ_ray)
+    pdy = R_src - SDD_3d * cos(γ_ray)
+    lines!(axA, [0.0, pdx], [R_src - 4.0, pdy], [0.0, 0.0]; color = FIG_STYLE.ray, linewidth = 4.6)
+    scatter!(axA, [pdx], [pdy], [0.0]; color = FIG_STYLE.ray, markersize = 16)
+
+    # =========================================================================
+    # Panel B: 3D Isometric Zoom of the Active Row's Contiguous 3x3 Same-Parity Patch!
+    # =========================================================================
+    add_panel_header!(fig, 1, 2, "B. 3D Active-Row 3x3 Patch", "Same-Parity Views: 1 Center + 8 Neighbors")
+    axB_leg = Axis(
+        fig[3, 2];
+        bottomspinevisible = false, leftspinevisible = false,
+        topspinevisible = false, rightspinevisible = false,
+    )
+    hidedecorations!(axB_leg)
+    draw_legend_pill!(
+        axB_leg, 0.01, 0.99, 0.04, 0.96,
+        LegendEntry[
+            le_box("Center Ray", FIG_STYLE.ray),
+            le_box("8 Neighbors", FIG_STYLE.proposed),
+            le_box("Outside Patch", "#dce3ec"),
+        ];
+        ncols = 2, fontsize = 19,
+    )
+    xlims!(axB_leg, 0.0, 1.0)
+    ylims!(axB_leg, 0.0, 1.0)
+
+    axB = Axis3(
         fig[4, 2];
-        xlabel = "Detector Column Offset", ylabel = "Same-Parity View Offset",
-        xticks = ([1.0, 2.0, 3.0], ["Col -1", "Col 0", "Col +1"]),
-        yticks = ([1.0, 2.0, 3.0], ["V - 2", "V0", "V + 2"]),
-        aspect = DataAspect(),
-        xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
-        xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
-        xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
-        xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
-        spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
-        xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+        xlabel = "Detector Column", ylabel = "Same-Parity View", zlabel = "Incoming Rays",
+        xticks = ([-2.0, -1.0, 0.0, 1.0, 2.0], ["-2", "-1", "0", "+1", "+2"]),
+        yticks = ([-2.0, -1.0, 0.0, 1.0, 2.0], ["V-4", "V-2", "V0", "V+2", "V+4"]),
+        zticks = ([0.0, 1.8], ["Det.", "Rays"]),
+        xlabelsize = 21, ylabelsize = 21, zlabelsize = 21,
+        xticklabelsize = 16, yticklabelsize = 16, zticklabelsize = 16,
+        azimuth = -0.68, elevation = 0.50,
     )
-    for jv in 1:3, ic in 1:3
-        w = w_grid[ic, jv]
-        x0 = Float64(ic) - 0.46; x1 = Float64(ic) + 0.46
-        y0 = Float64(jv) - 0.46; y1 = Float64(jv) + 0.46
-        is_c = (ic == 2 && jv == 2)
-        poly!(axB, [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]; color = (FIG_STYLE.proposed, 0.10 + 0.78 * w), strokecolor = is_c ? FIG_STYLE.ray : FIG_STYLE.gray_dark, strokewidth = is_c ? 4.5 : 1.6)
-        tcol = w > 0.55 ? "#ffffff" : FIG_STYLE.text
-        text!(axB, Float64(ic), Float64(jv) + 0.11; text = @sprintf("w = %.2f", w), align = (:center, :center), fontsize = 20, font = :bold, color = tcol)
-        text!(axB, Float64(ic), Float64(jv) - 0.14; text = @sprintf("T = %.0f", T_grid[ic, jv]), align = (:center, :center), fontsize = 17, color = tcol)
+
+    for c_i in -2:2, v_step in -2:2
+        x0 = Float64(c_i) - 0.45; x1 = Float64(c_i) + 0.45
+        y0 = Float64(v_step) - 0.45; y1 = Float64(v_step) + 0.45
+        top_c = (c_i == 0 && v_step == 0) ? FIG_STYLE.ray : (abs(c_i) <= 1 && abs(v_step) <= 1) ? FIG_STYLE.proposed : "#dce3ec"
+        side_c = (c_i == 0 && v_step == 0) ? "#c2410c" : (abs(c_i) <= 1 && abs(v_step) <= 1) ? "#166534" : "#b8c4d4"
+        box3d!(axB, x0, x1, y0, y1, 0.0, 0.42, top_c, side_c, "#334155", 1.2)
     end
-    xlims!(axB, 0.45, 3.55)
-    ylims!(axB, 0.45, 3.55)
 
-    # Panel C: Bin 4 Energy Share Across Rod Edge (Eq. 13).
-    n_p = length(T0)
-    cols_p = Float64[Float64(d.c_start + i - 1) for i in 1:n_p]
-    p4_raw  = Float64[yr4[i] / max(yr1[i] + yr2[i] + yr3[i] + yr4[i], 1.0) for i in 1:n_p]
-    p4_hypr = Float64[yh4[i] / max(yh1[i] + yh2[i] + yh3[i] + yh4[i], 1.0) for i in 1:n_p]
-    p4_true = Float64[yt4[i] / max(yt1[i] + yt2[i] + yt3[i] + yt4[i], 1.0) for i in 1:n_p]
-    win_lo = max(1, idx - 65)
-    win_hi = min(n_p, idx + 65)
-    cw = cols_p[win_lo:win_hi]
+    z_wt = 1.75
+    for c_edge in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5)
+        quad3d!(axB, (c_edge, 1.5, 0.42), (c_edge, 2.5, 0.42), (c_edge, 2.5, z_wt), (c_edge, 1.5, z_wt), "#64748b", 0.65)
+        lines!(axB, [c_edge, c_edge, c_edge], [1.5, 2.5, 2.5], [z_wt, z_wt, 0.42]; color = "#334155", linewidth = 1.1)
+    end
+    for v_edge in (-2.5, -1.5, -0.5, 0.5, 1.5, 2.5)
+        quad3d!(axB, (-2.5, v_edge, 0.42), (-1.5, v_edge, 0.42), (-1.5, v_edge, z_wt), (-2.5, v_edge, z_wt), "#64748b", 0.65)
+        lines!(axB, [-2.5, -1.5, -1.5], [v_edge, v_edge, v_edge], [z_wt, z_wt, 0.42]; color = "#334155", linewidth = 1.1)
+    end
+    quad3d!(axB, (-2.5, 2.5, 0.42), (2.5, 2.5, 0.42), (2.5, 2.5, z_wt), (-2.5, 2.5, z_wt), "#475569", 0.72)
+    quad3d!(axB, (-2.5, -2.5, 0.42), (-2.5, 2.5, 0.42), (-2.5, 2.5, z_wt), (-2.5, -2.5, z_wt), "#475569", 0.72)
 
-    add_panel_header!(fig, 6, 1, "C. Denoised Bin 4 Share (Eq. 13)", "Cuts Noise While Staying Locked on Sharp Edges")
+    for ic in 1:3, iv in 1:3
+        cx = Float64(ic - 2); vy = Float64(iv - 2)
+        is_c = (ic == 2 && iv == 2)
+        rcol = is_c ? FIG_STYLE.ray : FIG_STYLE.proposed
+        lines!(axB, [cx, cx], [vy, vy], [2.15, 0.44]; color = rcol, linewidth = is_c ? 5.0 : 3.2)
+        scatter!(axB, [cx], [vy], [0.46]; color = "#ffffff", markersize = is_c ? 14 : 11)
+        scatter!(axB, [cx], [vy], [0.46]; color = rcol, markersize = is_c ? 9 : 7)
+    end
+
+    # =========================================================================
+    # Panel C: Unwrapped 2D 3x3 Same-Parity Green Weight Grid (Eq. 15)
+    # =========================================================================
+    add_panel_header!(
+        fig, 6, 1,
+        "C. 3x3 Same-Parity Weights (Eq. 15)",
+        @sprintf("The 9 Rays from Panel B | Ray %d | Sum = %.2f / 9", col, w_sum),
+    )
     axC = Axis(
         fig[9, 1];
-        xlabel = "Detector Position (Around Chosen Ray)", ylabel = "Bin 4 Energy Share p₄",
+        xlabel = "Column Offset (Active Row)", ylabel = "Same-Parity View Offset",
+        xticks = ([-1.0, 0.0, 1.0], ["-1", "0", "+1"]),
+        yticks = ([-1.0, 0.0, 1.0], ["-2", "0", "+2"]),
         xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
         xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
         xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
@@ -1249,41 +1754,89 @@ let
         spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
         xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
     )
-    lines!(axC, cw, p4_raw[win_lo:win_hi]; color = (FIG_STYLE.muted, 0.65), linewidth = 1.6)
-    lines!(axC, cw, p4_hypr[win_lo:win_hi]; color = FIG_STYLE.proposed, linewidth = 3.2)
-    lines!(axC, cw, p4_true[win_lo:win_hi]; color = FIG_STYLE.text, linewidth = 2.4)
-    vlines!(axC, Float64(col); color = FIG_STYLE.ray, linestyle = :dash, linewidth = 2.4)
-    clo = minimum(p4_raw[win_lo:win_hi]) - 0.02
-    chi = maximum(p4_raw[win_lo:win_hi]) + 0.09
+    for ic in 1:3, iv in 1:3
+        cx = Float64(ic - 2); cy = Float64(iv - 2)
+        w = W_patch[ic, iv]; tj = T_patch[ic, iv]
+        is_c = (ic == 2 && iv == 2)
+        poly!(
+            axC,
+            [(cx - 0.44, cy - 0.44), (cx + 0.44, cy - 0.44), (cx + 0.44, cy + 0.44), (cx - 0.44, cy + 0.44)];
+            color = weight_hex(w),
+            strokecolor = is_c ? FIG_STYLE.ray : FIG_STYLE.pill_border_hex,
+            strokewidth = is_c ? 5.0 : 1.6,
+        )
+        txt_col = w > 0.50 ? "#ffffff" : FIG_STYLE.text
+        sub_col = w > 0.50 ? "#e2f5e9" : FIG_STYLE.subtitle
+        text!(axC, cx, cy + 0.13; text = @sprintf("%.2f", w), align = (:center, :center), fontsize = 24, font = :bold, color = txt_col)
+        text!(axC, cx, cy - 0.17; text = @sprintf("T = %.0f", tj), align = (:center, :center), fontsize = 17, color = sub_col)
+    end
+    xlims!(axC, -1.55, 1.55)
+    ylims!(axC, -1.55, 1.55)
+
+    # =========================================================================
+    # Panel D: Denoised Bin 4 Energy Share (%) across the sharp rod (Eq. 13)
+    # =========================================================================
+    n_p = length(T0)
+    c_mid = clamp(col, 270, 620)
+    i_lo = max(1, c_mid - 85 - d.c_start + 1)
+    i_hi = min(n_p, c_mid + 85 - d.c_start + 1)
+    n_win = i_hi - i_lo + 1
+    cols_c = Float64[Float64(d.c_start + i_lo + k - 2) for k in 1:n_win]
+    p_raw_pct  = Float64[100.0 * yr4[i_lo + k - 1] / max(yr1[i_lo + k - 1] + yr2[i_lo + k - 1] + yr3[i_lo + k - 1] + yr4[i_lo + k - 1], 1.0) for k in 1:n_win]
+    p_hypr_pct = Float64[100.0 * yh4[i_lo + k - 1] / max(yh1[i_lo + k - 1] + yh2[i_lo + k - 1] + yh3[i_lo + k - 1] + yh4[i_lo + k - 1], 1.0) for k in 1:n_win]
+    p_true_pct = Float64[100.0 * yt4[i_lo + k - 1] / max(yt1[i_lo + k - 1] + yt2[i_lo + k - 1] + yt3[i_lo + k - 1] + yt4[i_lo + k - 1], 1.0) for k in 1:n_win]
+
+    add_panel_header!(fig, 6, 2, "D. Denoised Energy Share (Eq. 13)", "3x3 Pool Cuts Noise & Keeps Rod Edges")
+    axD = Axis(
+        fig[9, 2];
+        xlabel = "Detector Position Around Chosen Ray", ylabel = "Bin 4 Share of Photons (%)",
+        xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
+        xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
+        xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
+        xtickwidth = FIG_STYLE.spine_lw, ytickwidth = FIG_STYLE.spine_lw,
+        spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
+        xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
+    )
+    lines!(axD, cols_c, p_raw_pct; color = (FIG_STYLE.muted, 0.55), linewidth = 1.5)
+    lines!(axD, cols_c, p_hypr_pct; color = FIG_STYLE.proposed, linewidth = 3.2)
+    lines!(axD, cols_c, p_true_pct; color = FIG_STYLE.text, linewidth = 2.4)
+    vlines!(axD, Float64(col); color = FIG_STYLE.ray, linestyle = :dash, linewidth = 2.6)
+    p_lo = min(minimum(p_true_pct), minimum(p_raw_pct)) - 1.5
+    p_hi_data = max(maximum(p_true_pct), maximum(p_raw_pct))
+    p_span = max(p_hi_data - p_lo, 8.0)
+    p_hi = p_hi_data + 0.36 * p_span
     draw_legend_pill!(
-        axC, cw[1] + 2.0, cw[end] - 2.0, chi - 0.25 * (chi - clo), chi - 0.02 * (chi - clo),
+        axD, cols_c[1] + 5.0, cols_c[end] - 5.0, p_hi_data + 0.06 * p_span, p_hi - 0.02 * p_span,
         LegendEntry[
             le_line("Proj. HYPR", FIG_STYLE.proposed; lw = 3.2),
             le_line("Truth", FIG_STYLE.text; lw = 2.4),
-            le_line("Raw Noisy", FIG_STYLE.muted; lw = 2.0),
-            le_line("Chosen Ray", FIG_STYLE.ray; style = 1, lw = 2.4),
+            le_line("Raw Noisy", FIG_STYLE.muted; alpha = 0.75, lw = 2.2),
+            le_line("Chosen Ray", FIG_STYLE.ray; style = 1, lw = 2.6),
         ];
-        ncols = 2, fontsize = 17,
+        ncols = 2, fontsize = 19,
     )
-    xlims!(axC, cw[1], cw[end])
-    ylims!(axC, clo, chi)
+    xlims!(axD, cols_c[1], cols_c[end])
+    ylims!(axD, p_lo, p_hi)
 
-    # Panel D: Exact Total-Photon Preservation (Eqs. 14, 16-17).
-    raw_b  = [yr1[idx], yr2[idx], yr3[idx], yr4[idx]]
-    hypr_b = [yh1[idx], yh2[idx], yh3[idx], yh4[idx]]
-    true_b = [yt1[idx], yt2[idx], yt3[idx], yt4[idx]]
-    T_r_sum = raw_b[1] + raw_b[2] + raw_b[3] + raw_b[4]
-    T_h_sum = hypr_b[1] + hypr_b[2] + hypr_b[3] + hypr_b[4]
+    # =========================================================================
+    # Panel E (Full-Width Bottom Strip): Exact Total Photons Preserved (Eqs. 14, 16-17)
+    # =========================================================================
+    raw_bins  = [yr1[idx], yr2[idx], yr3[idx], yr4[idx]]
+    hypr_bins = [yh1[idx], yh2[idx], yh3[idx], yh4[idx]]
+    true_bins = [yt1[idx], yt2[idx], yt3[idx], yt4[idx]]
+    sum_raw  = raw_bins[1] + raw_bins[2] + raw_bins[3] + raw_bins[4]
+    sum_hypr = hypr_bins[1] + hypr_bins[2] + hypr_bins[3] + hypr_bins[4]
+    sum_diff = abs(sum_hypr - sum_raw)
 
-    add_panel_header!(
-        fig, 6, 2,
-        "D. Exact Total Preservation (Eqs. 14–17)",
-        @sprintf("Sum Raw = %.1f | Sum Denoised = %.1f", T_r_sum, T_h_sum),
+    add_panel_header_span!(
+        fig, 11, 1, 2,
+        "E. Exact Total Photons Kept on Chosen Ray (Eqs. 14, 16-17)",
+        @sprintf("Sum Across All 4 Bins: Raw %.1f = Denoised %.1f (Difference = %.1e Photons)", sum_raw, sum_hypr, sum_diff),
     )
-    axD = Axis(
-        fig[9, 2];
-        xlabel = "Energy Bin", ylabel = "Effective Counts (y / D_k)",
-        xticks = ([1.0, 2.0, 3.0, 4.0], ["Bin 1", "Bin 2", "Bin 3", "Bin 4"]),
+    axE = Axis(
+        fig[14, 1:2];
+        xlabel = "Energy Bin (20-35, 35-55, 55-70, 70+ keV)", ylabel = "Photons on Chosen Ray",
+        xticks = ([1.0, 2.0, 3.0, 4.0], ["Bin 1 (20-35 keV)", "Bin 2 (35-55 keV)", "Bin 3 (55-70 keV)", "Bin 4 (70+ keV)"]),
         xlabelsize = FIG_STYLE.label_fs, ylabelsize = FIG_STYLE.label_fs,
         xticklabelsize = FIG_STYLE.tick_fs, yticklabelsize = FIG_STYLE.tick_fs,
         xticksize = FIG_STYLE.tick_size, yticksize = FIG_STYLE.tick_size,
@@ -1291,31 +1844,35 @@ let
         spinewidth = FIG_STYLE.spine_lw, bottomspinecolor = FIG_STYLE.spine, leftspinecolor = FIG_STYLE.spine,
         xgridvisible = false, ygridvisible = false, topspinevisible = false, rightspinevisible = false,
     )
+    xs = [1.0, 2.0, 3.0, 4.0]
     for k in 1:4
-        xk = Float64(k)
-        poly!(axD, [(xk - 0.34, 0.0), (xk - 0.02, 0.0), (xk - 0.02, raw_b[k]), (xk - 0.34, raw_b[k])]; color = "#cbd5e1", strokewidth = 0)
-        poly!(axD, [(xk + 0.02, 0.0), (xk + 0.34, 0.0), (xk + 0.34, hypr_b[k]), (xk + 0.02, hypr_b[k])]; color = bin_color(k), strokewidth = 0)
+        xk = xs[k]
+        poly!(axE, [(xk - 0.30, 0.0), (xk - 0.02, 0.0), (xk - 0.02, raw_bins[k]), (xk - 0.30, raw_bins[k])]; color = "#cbd5e1", strokewidth = 0)
+        poly!(axE, [(xk + 0.02, 0.0), (xk + 0.30, 0.0), (xk + 0.30, hypr_bins[k]), (xk + 0.02, hypr_bins[k])]; color = bin_color(k), strokewidth = 0)
+        lines!(axE, [xk - 0.33, xk + 0.33], [true_bins[k], true_bins[k]]; color = FIG_STYLE.text, linewidth = 3.0)
     end
-    scatter!(axD, [1.0, 2.0, 3.0, 4.0], true_b; color = FIG_STYLE.text, markersize = 13)
-    yD_m = max(maximum(raw_b), maximum(hypr_b), maximum(true_b), 10.0)
+    scatter!(axE, xs, true_bins; color = FIG_STYLE.text, markersize = 12)
+    yE_max = max(maximum(raw_bins), maximum(hypr_bins), maximum(true_bins), 10.0)
+    yE_top = 1.28 * yE_max
     draw_legend_pill!(
-        axD, 0.55, 4.45, 1.08 * yD_m, 1.28 * yD_m,
+        axE, 1.10, 3.90, 1.07 * yE_max, 1.24 * yE_max,
         LegendEntry[
             le_box("Raw Noisy", "#cbd5e1"),
             le_box("Denoised", FIG_STYLE.bin3),
             le_dot("Truth", FIG_STYLE.text),
         ];
-        ncols = 3, fontsize = 18,
+        ncols = 3, fontsize = 19,
     )
-    xlims!(axD, 0.42, 4.58)
-    ylims!(axD, 0.0, 1.32 * yD_m)
+    xlims!(axE, 0.42, 4.58)
+    ylims!(axE, 0.0, yE_top)
 
-    for r in (1, 6)
+    for r in (1, 6, 11)
         rowsize!(fig.layout, r, Fixed(FIG_STYLE.title_h))
         rowsize!(fig.layout, r + 1, Fixed(FIG_STYLE.subtitle_h))
-        rowsize!(fig.layout, r + 2, Fixed(FIG_STYLE.header_gap))
+        rowsize!(fig.layout, r + 2, r == 1 ? Fixed(74) : Fixed(FIG_STYLE.header_gap))
     end
     rowsize!(fig.layout, 5, Fixed(FIG_STYLE.panel_row_gap))
+    rowsize!(fig.layout, 10, Fixed(FIG_STYLE.panel_row_gap))
     rowgap!(fig.layout, FIG_STYLE.row_gap)
     colgap!(fig.layout, FIG_STYLE.col_gap)
     fig
@@ -1323,16 +1880,18 @@ end
 
 # ╔═╡ 8972da8c-e444-5d1a-808e-b7b217d60e58
 md"""
-### Step-by-Step Guide to Figure 4A (Panels A through D, Eqs. 12–17)
+### Step-by-Step Guide to Figure 4A (Panels A through E, Eqs. 12–17)
 
-1. **Panel A: 3D Gammex Phantom Inside the CT Scanner.**
-   The dark dot marks the **X-Ray Tube**, aiming your single **orange Chosen Ray** (`Channel` set by the slider) through the 3D Gammex 472 phantom onto the bold dark **Active Detector Row** (rows above and below are never mixed!).
-2. **Panel B: `3 × 3` Same-Parity Edge-Stopping Weight Grid (Eq. 15).**
-   Shows the 9 same-parity neighbors (`Col -1, 0, +1` × `V-2, V0, V+2`, keeping odd and even scan halves strictly independent!) and their automatic Poisson weights ``w_{ij} = \exp[-(T_i - T_j)^2 / (2(T_i + T_j))]`` with **no tunable threshold**. Drag the slider across flat water (`Channel 340`), an internal rod edge (`Channel 480`), and the outer body rim (`Channel 238`) and watch cross-edge tiles drop straight to `w = 0.00`!
-3. **Panel C: Cleaner Bin 4 Energy Share Without Rounding Edges (Eq. 13).**
+1. **Panel A: 3D Gammex Phantom Inside the CT Scanner (Drag to Rotate!).**
+   The dark housing marks the **X-Ray Tube**, aiming your single **orange Chosen Ray** (`Channel` set by the slider) through the real 16-rod Gammex 472 phantom onto the bold dark **Active Detector Row** (rows above and below are never mixed!).
+2. **Panel B: 3D Active-Row `3 × 3` Same-Parity Patch.**
+   Zooms directly onto the active row's detector blocks across same-parity gantry views (`V-2, V0, V+2`, keeping odd and even scan halves strictly independent!): 1 orange center ray surrounded cleanly by its 8 contiguous forest-green neighbors.
+3. **Panel C: Unwrapped `3 × 3` Same-Parity Edge-Stopping Weight Grid (Eq. 15).**
+   Shows the exact automatic Poisson weights ``w_{ij} = \exp[-(T_i - T_j)^2 / (2(T_i + T_j))]`` on those 9 rays with **no tunable threshold**. Drag the slider across flat water (`Channel 340`), an internal rod edge (`Channel 480`), and the outer body rim (`Channel 238`) and watch cross-edge tiles drop straight to `0.00`!
+4. **Panel D: Cleaner Bin 4 Energy Share Without Rounding Edges (Eq. 13).**
    Bold forest-green **Projection HYPR** cuts jagged gray noise while staying locked onto the sharp black **Noise-Free Truth** rod boundaries.
-4. **Panel D: Denoised Counts & Exact Total Preservation (Eqs. 14, 16–17).**
-   Adding all four denoised bin counts reproduces the raw total photons ``T_i`` identically (see Panel D's subtitle!), proving **Eqs. (16)–(17)** hold exactly.
+5. **Panel E: Denoised Counts & Exact Total Preservation (Eqs. 14, 16–17).**
+   Adding all four denoised bin counts reproduces the raw total photons ``T_i`` identically (see Panel E's subtitle!), proving **Eqs. (16)–(17)** hold exactly.
 
 ## 4.2 Translating Denoised Counts into Water and Iodine (Eq. 18)
 
