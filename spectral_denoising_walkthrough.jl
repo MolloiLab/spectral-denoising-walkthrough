@@ -399,9 +399,18 @@ end
 md"""
 # 1. Digital Phantoms and Simulated Scanner Measurements
 
-Every figure in this walkthrough uses realistic simulated four-bin photon-counting CT acquisitions (**Siemens NAEOTOM Alpha**, `140 kVp`, `10.12 mGy` CTDIvol, 4 energy bins: `20–35`, `35–55`, `55–70`, and `70+ keV`) on two digital phantoms:
+Every figure in this walkthrough uses realistic simulated four-bin photon-counting CT acquisitions (**Siemens NAEOTOM Alpha**) on two digital phantoms:
 1. **Gammex 472 calibration phantom** (16 material inserts including iodine `2–20 mg/mL`, calcium `50–300 mg/mL`, solid water, adipose, and blood) on a `350 mm` field of view (`0.4 mm` slices).
 2. **XCAT 3.0 adult male chest phantom** (arterial phase, `15.5 mg/mL` iodinated coronary arteries and calcified LAD plaque) on a `200 mm` cardiac field of view (`0.39 mm` pixels, `0.4 mm` slices).
+
+| Setting | Value Used (Exact Paper Configuration) |
+|---|---|
+| **Detector & energy bins** | Cadmium telluride (CdTe), 4 energy bins (`20–35`, `35–55`, `55–70`, and `70+ keV`), pulse pile-up, charge sharing, and realistic pixel-to-pixel gain/threshold variation |
+| **Scanner geometry** | Source to center: `610 mm` · Source to detector: `1113 mm` · Detector pixel size at center: `0.373 × 0.399 mm` · Focal spot: `0.4 × 0.5 mm` |
+| **X-ray beam & rotation** | `140 kVp`, `0.9 mm` titanium + `3.0 mm` aluminum filtration, `1200` views per `0.5 s` rotation, `5 mm` beam width |
+| **Radiation dose** | Matched to physical clinical scan at **`10.12 mGy`** CTDIvol |
+| **Reconstruction grids** | Gammex 472: `512 × 512` (`350 mm` FOV, `0.4 mm` slices) · XCAT Heart: `512 × 512` (`200 mm` cardiac FOV, `0.4 mm` slices) |
+| **Fitted FDK pair windows** | Composite ``W_M``: cutoff `0.50`, steepness `2.0` · Complement ``W_\perp``: cutoff `0.45`, steepness `6.0` (the **only** setting fitted per scanner) |
 """
 
 # ╔═╡ 1a010002-1000-4000-8000-000000000001
@@ -455,6 +464,14 @@ let
     colgap!(fig.layout, 20)
     fig
 end
+
+# ╔═╡ 1b010001-1000-4000-8000-000000000001
+md"""
+!!! tip "Section 1 Checkpoint: What We Built and Why It Matters"
+    - **Our end goal for the whole notebook:** Turn noisy multi-energy X-ray counts into clean, sharp Virtual Monoenergetic Images (VMIs) without blurring fine edges (like small coronary arteries) and using the exact same algorithm for every spectral CT scanner.
+    - **What we just built in Section 1:** Two realistic digital test objects (a calibration rod phantom and a human heart phantom with coronary plaque) scanned **once** with the paper's exact four-bin photon-counting CT scanner model, saving both the realistic noisy counts and the ideal noise-free reference on disk.
+    - **Where we go next (Section 2):** Before we can denoise those raw counts, we need to understand three things about them: how material paths create the four bin counts, how noisy those counts are, and how to separate **sharp anatomy** from **smooth spectral information**.
+"""
 
 # ╔═╡ 10000002-0000-4000-8000-000000000001
 md"""
@@ -751,6 +768,30 @@ let
     fig
 end
 
+# ╔═╡ 2a010005-2000-4000-8000-000000000001
+md"""
+### Step-by-Step Guide to Figure 2A (Reading Eqs. 1 and 2 Visually)
+
+Follow the figure from **Panel A** to **Panel D** to see every single piece of Eqs. (1) and (2) in action:
+
+1. **Panel A: Where ``A_i`` and ``C_i`` come from.**
+   Look at the bright orange line shooting from the **X-Ray Tube** at the top, straight through the phantom, down to one spot on the dark gray **4-Bin Detector Arc**. Everything the X-ray passes through along that line is summarized by the two numbers in Panel A's subtitle: the total **water** path ``C_i`` (in cm) and the total **iodine** path ``A_i`` (in mg/cm``^2``).
+   *Try this:* Drag the first slider left and right. Watch the orange ray sweep across air (water drops to `0.0 cm`), through the solid-water cylinder (`20` to `33 cm`), and straight across bright calcium or iodine rods.
+
+2. **Panel B: What ``f_{1e}`` and ``f_{2e}`` mean at each X-ray energy.**
+   Read from left (low-energy X-rays, 20 keV) to right (high-energy X-rays, 140 keV). The blue **Water** curve (``f_{2e}``) gently slopes down. The purple **Iodine** curve (``f_{1e}``) is much stronger and leaps straight upward at **33.2 keV** (iodine's absorption edge). The subtle alternating gray zones and vertical dashed lines mark the scanner's four energy bins (20 to 35, 35 to 55, 55 to 70, and 70+ keV).
+
+3. **Panel C: Multiplying ``q_{ike}`` by ``\exp[-f_{1e} A_i - f_{2e} C_i]``.**
+   The faint dashed gray curve shows the **shape of the entering X-ray beam in air** (``q_{ike}``). As that beam travels through the water and iodine from Panel A, each energy is dimmed exponentially by ``\exp[-f_{1e} A_i - f_{2e} C_i]``. Because low-energy photons are absorbed much more heavily than high-energy ones, the surviving colored curves shift to the right toward higher energies. Each colored filled area shows the surviving photons that belong to one detector bin.
+   *Try this:* Drag **Inject Extra Iodine Along Ray** from `0` up to `200 mg/cm²`. Watch the lighter-teal Bin 2 and Bin 3 hills just above the dotted purple 33.2 keV line collapse while the darkest-teal Bin 4 (70+ keV) hill stays tall.
+
+4. **Panel D: The sum ``\sum_e`` in Eq. (1) and random counting in Eq. (2).**
+   The summation ``\sum_{e=1}^{N_E}`` in Eq. (1) simply adds up the area of each colored shape in Panel C to produce the four colored bars: those four heights are the **expected counts** ``\lambda_{i1}, \lambda_{i2}, \lambda_{i3}, \lambda_{i4}``.
+   The black vertical error whiskers spanning ``\pm\sqrt{\lambda_{ik}}`` show **Eq. (2)**: because photons arrive at random, an actual scan count ``Y_{ik}`` fluctuates around the bar height. The dark dots show the actual noisy photon counts recorded in our simulated scan of that exact ray, landing right near those whiskers.
+
+**Takeaway:** Eq. (1) maps a physical X-ray path (A) through material absorption curves (B) into four surviving energy spectra (C) whose areas equal the expected bin counts (D), while Eq. (2) predicts the random counting spread around each bar.
+"""
+
 # ╔═╡ 2b010002-2000-4000-8000-000000000001
 md"""
 ## 2.2 Real Detector Noise Scale & Splitting Total Photons from Energy Shares (Eqs. 3–5)
@@ -877,18 +918,46 @@ let
     fig
 end
 
+# ╔═╡ 2b010005-2000-4000-8000-000000000001
+md"""
+### Step-by-Step Guide to Figure 2B (Reading Eqs. 3–5 Visually)
+
+1. **Panel A: Real Detector Noise Scale ``D_k`` (Eq. 3).**
+   For the energy bin selected above, the dots plot empirical ``\operatorname{Var}[Y]/\lambda`` against expected photon count ``\lambda`` across the full scan:
+   - The dotted line at **`1.0`** is ideal pure Poisson counting.
+   - The dashed black line is **`D_k` measured directly from empty outer air rays** (the single constant our chain divides by to bring every bin onto a common photon-equivalent scale).
+   - The colored **Eq. (3)** curve captures the gentle low-count uptick from subtracted scatter and electronic noise.
+2. **Panel B: Smooth Energy Shares ``p_{ik} = y_{ik} / T_i`` (Eqs. 4–5).**
+   Dividing each bin by the strictly positive total photons ``T_i`` separates smooth material composition (``p_{ik}``) from fine geometric attenuation (``T_i``). Notice how flat ``p_{ik}`` stays inside water and how sharply it steps across the iodinated and calcified rods!
+"""
+
+# ╔═╡ 2b010006-2000-4000-8000-000000000001
+md"""
+!!! tip "Section 2 Checkpoint: What We Built and Why It Matters"
+    - **Why we did not stop at raw noisy counts:** If we solve Eq. (1) directly for iodine (``A_i``) and water (``C_i``) on raw dark rays, random photon noise does not just make the images grainy; the nonlinear math actually pushes ``A_i`` and ``C_i`` off by a systematic error (wrong CT numbers at 40 keV). Yet if we simply blurred the raw bin sinograms first, we would destroy spatial resolution.
+    - **What the algorithm actually uses from Eqs. (1) to (5):**
+      1. **From Eq. (1):** The empty-scanner X-ray brightness at each energy (``q_{ike}``, the dashed gray curve in Figure 2A, Panel C) is the *only* place scanner hardware enters. Everything downstream uses the exact same math for every scanner.
+      2. **From Eqs. (2) and (3):** Dividing each bin by its empty-air scaling factor ``D_k`` rescales any scanner's readings into standard photon-counting units (variance equal to mean in air) so one shared noise rule works everywhere. (The low-count scatter term ``s_k^2`` is **not** modeled inside the denoiser; Panel A in Figure 2B is simply our check showing where the simple counting rule starts to bend in very dark rays.)
+      3. **From Eqs. (4) and (5):** Splitting every ray into **sharp Total Photons (``T_i``)** times **smooth Energy Shares (``p_{ik}``)** gives us the exact trick we need: we leave ``T_i`` sharp and untouched, borrow immediate neighbors only to calm the noisy shares ``p_{ik}``, and then solve Eq. (1) for ``(A_i, C_i)`` with far less low-count error and without blurring edges.
+    - **Where we go next (Section 3):** Introduce **HYPR-LR**, the general mathematical recipe for keeping a sharp composite signal untouched while smoothing only the noisy relative differences between channels.
+"""
+
 # ╔═╡ 10000003-0000-4000-8000-000000000001
 md"""
 # 3. Classical HYPR-LR and Its Limitations (Eqs. 6–11)
 
-Before introducing our modified estimator, we inspect **classical HYPR-LR** (Mistretta et al., 2006; Leng et al., 2011) on our real four-bin scan to see both its **brilliant core idea** and the **two exact weaknesses** it left open!
+Before applying denoising to our scanner data, we introduce the classic **HYPR-LR** idea (Highly Constrained Backprojection with Local Reconstruction). The goal is simple: **remove noise from individual energy channels without blurring sharp edges**.
 
-```math
-\hat{x}_k = x_c \cdot \frac{\mathcal{L}[x_k]}{\mathcal{L}[x_c]} \qquad \text{(Eqs. 6–11)}
-```
+### First: How to Read the Symbols in This Section
 
-1. **Weakness 1 (Uniform box blurs material edges):** Classical HYPR-LR smooths ``x_k`` and ``x_c`` with a **uniform unweighted box** ``\mathcal{L}``. Widening the box smears sharp rod boundaries in the ratio ``\mathcal{L}[x_4]/\mathcal{L}[x_c]``.
-2. **Weakness 2 (Division by near-zero composite blows up):** Whenever the composite ``x_c`` approaches zero (such as CT attenuation in air or lung), dividing by ``\mathcal{L}[x_c]`` amplifies noise explosively.
+| Symbol | Plain-English Meaning | Where You See It in Figure 3 |
+|---|---|---|
+| **``x_1, \dots, x_K``** | The ``K`` noisy energy channels (here, our 4 energy-bin measurements) | Four faint colored curves in Panel A |
+| **``w_k``** | Weight given to each channel when averaging (all positive, adding up to 1) | Equal weights ``w_k = 1/4`` in Panel A |
+| **``x_c``** | The **composite** formed by combining all channels together | Bold black curve in Panel A |
+| **``\mathcal{L}[\cdot]``** | A simple local smoothing (averaging) box of width set by the slider | Smooths both ``x_k`` and ``x_c`` before dividing |
+| **``\hat{x}_k``** | The **denoised estimate** of channel ``k`` | Bold green curve in Panel C |
+| **``a_k(\mathbf{r})``** | The true relative ratio of channel ``k`` to the composite at position ``\mathbf{r}`` | Bold black curve in Panel B |
 """
 
 # ╔═╡ 3a010002-3000-4000-8000-000000000001
@@ -1002,22 +1071,51 @@ let
     fig
 end
 
+# ╔═╡ 3a010004-3000-4000-8000-000000000001
+md"""
+### What Classical HYPR-LR Did vs. Did Not Do (Reading Figure 3)
+
+| Feature | Classical HYPR-LR (Johnson 2008; Leng 2011) | Our Generalized Local-Likelihood Chain (Sections 4 & 6) |
+|---|---|---|
+| **Core idea** | Multiply a sharp composite ``x_c`` by a smoothed channel ratio ``\mathcal{L}[x_k]/\mathcal{L}[x_c]`` | Preserves the exact sharp composite (`T_i` in projection, `M` in image) while smoothing only the spectral split |
+| **Weakness 1: Uniform averaging box** | Uses an **unweighted uniform box** ``\mathcal{L}`` (smears sharp Bin 4 rod dips in **Panel A** as width grows!) | Weights every neighbor automatically by statistical similarity in the composite (**Eqs. 15 & 25**), shutting off across edges! |
+| **Weakness 2: Division near zero** | Divides by ``\mathcal{L}[x_c]``, which **blows up in air and lung** (**Panel B**) | **Section 4** works on strictly positive photon counts (`T_i > 0`); **Section 6** uses an **additive** update on ``I_\perp`` that never divides by ``M``! |
+| **Window width** | Hardcoded fixed box (e.g. `7 × 7`) | Fixed compact `3 × 3` same-parity patch in projection; **blind odd/even half-view risk** selects optimal width ``W`` automatically in image domain! |
+"""
+
+# ╔═╡ 3a010005-3000-4000-8000-000000000001
+md"""
+!!! tip "Section 3 Checkpoint: What We Built and Why It Matters"
+    - **What classical HYPR-LR gets right (and we keep):** Multiplying back by a sharp, low-noise composite preserves overall structural edges far better than plain blurring (Panel C) while conserving the composite identically (Eq. 11).
+    - **The two exact things classical HYPR-LR did NOT do (and how our chain fixes both):**
+      1. **Edge-stopping weights for material boundaries:** Classical HYPR-LR used a plain uniform averaging box (equal weights `1/N`), which works for same-material brightness edges but smears **material-ratio jumps** across iodine/calcium boundaries (Panel B). *Our fix in Sections 4 and 6:* compute edge-stopping weights ``w_{ij}`` directly from the composite (normalized by its local noise), so water rays never average across an edge into iodine rays.
+      2. **Safe behavior near zero:** Classical HYPR-LR's ratio ``\mathcal{L}[x_k]/\mathcal{L}[x_c]`` blows up in air and lung (Panel D). *Our fix:* stay in strictly positive **photon counts** (``T_i > 0``) in Section 4, and replace the ratio with an **additive** update in Section 6.
+    - **Where we go next (Section 4):** Apply this composite-weighted HYPR estimator to our positive photon counts ``T_i`` and ``p_{ik}`` from Section 2, right before material decomposition into ``(\hat{A}_i, \hat{C}_i)``.
+"""
+
 # ╔═╡ 10000004-0000-4000-8000-000000000001
 md"""
 # 4. Projection-Domain HYPR-LR and Material Decomposition (Eqs. 12–18)
 
-Now we solve **both** weaknesses right inside the strictly positive pre-log photon counts **before** reconstruction begins:
-- **Exact total-photon composite:** ``T_i = \sum_k y_{ik} > 0`` everywhere (zero division blow-up!).
-- **Compact `3 × 3` same-parity patch** within a **single detector row** (`3` adjacent columns × `3` views spaced two steps apart, keeping odd and even scan halves strictly independent for Sections 5–6!).
-- **Adaptive Poisson edge-stopping weights** (**Eq. 15**):
+Now we put Section 3's lessons to work on our real four-bin scan **before** reconstructing any image. Remember the two gaps classical HYPR-LR left open: (1) its uniform averaging box smeared across material edges, and (2) dividing by a near-zero composite blew up in air. Here we fix **both** right in the raw photon counts, and then convert those denoised counts into clean water and iodine path lengths.
 
-```math
-T_i = \sum_{k=1}^K y_{ik} \;\; \text{(Eq. 12)}, \qquad
-\hat{y}_{ik} = T_i \hat{p}_{ik} \;\; \text{(Eqs. 13–14)}, \qquad
-w_{ij} = \exp\!\left[-\frac{(T_i - T_j)^2}{2(T_i + T_j)}\right] \;\; \text{(Eq. 15)}
-```
+### First: How to Read the Symbols in This Section
 
-Because ``\sum_k \hat{p}_{ik} = 1``, the denoised counts **preserve total photons identically** (**Eqs. 16–17**), and feed cleanly into basis-vmi's working Poisson material decomposition (**Eq. 18**) to produce dramatically cleaner iodine ``\hat{A}_i`` and water ``\hat{C}_i`` sinograms while keeping their anti-correlated noise intact!
+| Symbol | Plain-English Meaning | Where You See It in Figures 4A & 4B |
+|---|---|---|
+| **``T_i``** | **Total photons** summed across all 4 bins on ray ``i`` (always strictly positive, never zero!) | Orange ray marker in Fig. 4A Panels B–C; sum check in Panel D |
+| **``\mathcal{N}_i``** | Tiny **`3 × 3` same-parity patch** around ray ``i`` (3 adjacent columns × 3 angles two steps apart, **one detector row only**) | The 9 tiles in Fig. 4A Panel A |
+| **``w_{ij}``** | **Edge-stopping weight** (between `0` and `1`) comparing neighbor ``j``'s total photons ``T_j`` against ``T_i`` | Green intensity and numbers in Fig. 4A Panel A; bell curve in Panel B |
+| **``\hat{p}_{ik}``** | **Denoised energy share** for bin ``k`` on ray ``i`` (always sums to `100%` across the 4 bins) | Bold green curve in Fig. 4A Panel C |
+| **``\hat{y}_{ik}``** | **Denoised photon count** for bin ``k`` on ray ``i`` (``T_i \hat{p}_{ik}``) | Colored right-hand bars in Fig. 4A Panel D |
+| **``(\hat{A}_i, \hat{C}_i)``** | **Estimated iodine and water path lengths** along ray ``i`` found by fitting Eq. (18) | Solution dots in Fig. 4B Panel A; profiles in Panels B–C |
+"""
+
+# ╔═╡ 60cd54b3-3834-5051-b4ff-7b088c564cd6
+md"""
+!!! note "Why Are Total Photons Strictly Positive (``T_i > 0``) on Real Clinical Scanners, and What If a Patient Fills the FOV?"
+    - **Why ``T_i > 0`` holds physically:** Even through thick anatomy or dense bone, clinical CT tubes deliver thousands of entering photons per ray across the full spectrum, and real detector pre-processing (dark-current/offset calibration and scatter correction) keeps total transmitted photon-equivalent counts strictly positive across the active beam. In our simulation, every ray along the Gammex 472 and XCAT heart has ``T_i \gg 0`` naturally without artificial clamping.
+    - **What if a large patient fills the outer channels (no empty air rays in the scan)?** On a clinical scanner, the air-ray dispersion ``D_k`` is measured directly from the scanner's **pre-calibrated daily air scan** (the exact same calibration scan that provides ``I_{0,k}``!). Here we measure ``D_k`` from the outer air rays of the acquisition because empty air rays are present at the edges of the phantom.
 """
 
 # ╔═╡ 4a010002-4000-4000-8000-000000000001
@@ -1223,6 +1321,26 @@ let
     fig
 end
 
+# ╔═╡ 8972da8c-e444-5d1a-808e-b7b217d60e58
+md"""
+### Step-by-Step Guide to Figure 4A (Panels A through D, Eqs. 12–17)
+
+1. **Panel A: 3D Gammex Phantom Inside the CT Scanner.**
+   The dark dot marks the **X-Ray Tube**, aiming your single **orange Chosen Ray** (`Channel` set by the slider) through the 3D Gammex 472 phantom onto the bold dark **Active Detector Row** (rows above and below are never mixed!).
+2. **Panel B: `3 × 3` Same-Parity Edge-Stopping Weight Grid (Eq. 15).**
+   Shows the 9 same-parity neighbors (`Col -1, 0, +1` × `V-2, V0, V+2`, keeping odd and even scan halves strictly independent!) and their automatic Poisson weights ``w_{ij} = \exp[-(T_i - T_j)^2 / (2(T_i + T_j))]`` with **no tunable threshold**. Drag the slider across flat water (`Channel 340`), an internal rod edge (`Channel 480`), and the outer body rim (`Channel 238`) and watch cross-edge tiles drop straight to `w = 0.00`!
+3. **Panel C: Cleaner Bin 4 Energy Share Without Rounding Edges (Eq. 13).**
+   Bold forest-green **Projection HYPR** cuts jagged gray noise while staying locked onto the sharp black **Noise-Free Truth** rod boundaries.
+4. **Panel D: Denoised Counts & Exact Total Preservation (Eqs. 14, 16–17).**
+   Adding all four denoised bin counts reproduces the raw total photons ``T_i`` identically (see Panel D's subtitle!), proving **Eqs. (16)–(17)** hold exactly.
+
+## 4.2 Translating Denoised Counts into Water and Iodine (Eq. 18)
+
+```math
+(\hat{A}_i, \hat{C}_i) = \underset{A_i,\, C_i}{\operatorname{argmin}} \sum_{k=1}^{K} \left[ \lambda_{ik}(A_i, C_i) - \hat{y}_{ik} \log \lambda_{ik}(A_i, C_i) \right] \qquad \text{(Eq. 18)}
+```
+"""
+
 # ╔═╡ 4a010004-4000-4000-8000-000000000001
 let
     d = SEC4_DATA
@@ -1361,19 +1479,62 @@ let
     fig
 end
 
+# ╔═╡ 4a010005-4000-4000-8000-000000000001
+md"""
+### Step-by-Step Guide to Figure 4B (Reading Eq. 18 Visually)
+
+1. **Panel A: What Material Decomposition Actually Produces (Split Iodine Sinogram).**
+   Instead of four separate energy-bin sinograms, Eq. (18) translates the scan into two separated materials, isolating the **iodine rods alone** as glowing braided sinusoidal ribbons against a dark water background:
+   - **Top half (`180°–360°`, Raw Noisy):** Passing raw noisy counts straight into Eq. (18) produces a grainy snowstorm of streaks across the iodine sinogram.
+   - **Bottom half (`0°–180°`, Projection HYPR):** Denoising the energy shares first clears away the background snow dramatically (`-64%` iodine noise!) while keeping every narrow sinusoidal rod ribbon sharp.
+   - The clean white line at **`180°`** marks the exact horizontal slice plotted in Panels B and C.
+
+2. **Panels B & C: Separated Iodine (``\hat{A}_i``) and Water (``\hat{C}_i``) Profiles.**
+   Across the left half of the phantom at `180°`, the bold green **Projection HYPR** curves track the sharp black **Noise-Free Truth** closely while cutting out most of the jagged gray noise in both iodine (Panel B) and water (Panel C), with no rod-edge smearing and no quantitative shift.
+
+3. **Panel D: Quieter *and* Still 100% Valid for Section 5 (Pair Recon & ACNR).**
+   Plotting water error ``\Delta C`` against iodine error ``\Delta A`` reveals two critical facts at once:
+   - The green **Projection HYPR** cloud is dramatically tighter than the gray **Raw Noisy** cloud (`-64%` iodine error, `-50%` water error).
+   - Just as important, **strong negative correlation stays intact** (`HYPR r = -0.75` vs. `Raw r = -0.94`, *"More Iodine = Less Water"*). Notice why the cloud became shorter along the diagonal: Projection HYPR-LR shrank the long diagonal spectral-split error dramatically while leaving the short total-photon axis (``T_i``) untouched. The remaining strong anti-correlation is exactly what Section 5's **Uncorrelated Pair Reconstruction** and **ACNR** will exploit next!
+
+### Why Our Denoised Water & Iodine Stay Valid for Downstream Reconstruction (Section 5)
+
+| Requirement for Downstream Chain | What Could Go Wrong with a Naive Denoiser | Why Projection HYPR-LR Passes Cleanly |
+|---|---|---|
+| **Quantitative accuracy (no bias)** | Over-smoothing counts or breaking forward-model consistency shifts iodine mg/mL values. | Exact total preservation (Eq. 17) + consistent working Poisson objective (Eq. 18) keeps mean iodine and water error near zero. |
+| **Sharp material edges** | Uniform box smoothing blurs narrow iodine vessels and rod steps before FDK. | Tiny `3 × 3` patch with Eq. (15) edge-stopping weights + local-linear plane fit keeps rod edges locked to truth (Panels A–C). |
+| **Anti-correlated noise for ACNR & VMIs** | Denoising water and iodine independently breaks noise cancellation between them, ruining ACNR and minimum-noise VMIs. | All 4 energy bins use the **exact same weights ``w_{ij}``** and preserve ``T_i``, keeping strong negative correlation intact (Panel D). |
+| **Independent odd/even scan halves** | Mixing adjacent rotation angles contaminates odd/even half-reconstructions used to measure noise covariance ``\beta`` and risk. | Pooling **same-parity views only (`view_stride = 2`)** within one detector row keeps odd and even halves strictly independent! |
+"""
+
+# ╔═╡ 4a010006-4000-4000-8000-000000000001
+md"""
+!!! tip "Section 4 Checkpoint: What We Built and Why It Matters"
+    - **Both flaws of classical HYPR-LR are now fixed in projection space:**
+      1. Working on strictly positive **total photons ``T_i``** (Eq. 12) eliminates the near-zero division blow-up forever.
+      2. Weighting neighbors inside a tiny ``3 \times 3`` same-parity patch by ``w_{ij} = \exp[-(T_i - T_j)^2 / (2(T_i + T_j))]`` (Eq. 15) stops cross-edge pooling automatically with zero tunable threshold, while never mixing detector rows or odd/even angles.
+    - **Exact total preservation (Eqs. 16–17):** Projection HYPR-LR cleans only the noisy energy shares ``\hat{p}_{ik}`` while leaving every ray's total photon count ``T_i`` completely untouched (`0` total-count blur).
+    - **Huge head start before reconstruction (Eq. 18):** Passing ``\hat{y}_{ik}`` into the working Poisson decomposition objective shrinks both water and iodine sinogram noise dramatically before FDK ever runs.
+    - **Where we go next (Section 5):** Turn the remaining steep diagonal anti-correlation in Panel D into an advantage by reconstructing two **noise-uncorrelated** images (the sharp minimum-noise composite ``M`` and its spectral complement ``I_\perp``) with separate filters and ACNR on ``I_\perp`` only.
+"""
+
 # ╔═╡ 10000005-0000-4000-8000-000000000001
 md"""
-# 5. Uncorrelated Pair Reconstruction and Classic ACNR (Eqs. 19–23)
+# 5. Uncorrelated Pair Reconstruction and ACNR (Eqs. 19–23)
 
-After filtered backprojection (FDK), reconstructed iodine ``a`` and water ``c`` have strongly anti-correlated noise (Kalender et al., 1988). Building on Kalender et al. (1988) and Grant et al. (2014), we rotate ``(a, c)`` into an **uncorrelated pair** consisting of the sharp minimum-noise VMI ``M`` at ``E^\star`` and the spectral complement ``I_\perp = a - \beta M`` (**Eqs. 19–22**):
+In Section 4 we cut water and iodine projection noise by 50–64%, **yet their remaining errors are still strongly anti-correlated** (guessing too much iodine means guessing too little water). Now we reconstruct those sinograms into 3D CT images with filtered backprojection (FDK). Instead of reconstructing noisy water and iodine directly with different filters (which would break their noise cancellation!), we **rotate them into two noise-uncorrelated images**, filter each with its own FDK window, and apply **Anticorrelated Noise Reduction (ACNR)** to the spectral difference image only.
 
-```math
-I_\perp = a - \beta M \;\; \text{(Eq. 20)}, \qquad
-\mu_{\mathrm{VMI}}(E_0) = \mathcal{A}(E_0)\, M + \mathcal{B}(E_0)\, I_\perp \;\; \text{(Eqs. 21–22)}, \qquad
-W(\nu) = \exp\!\left[-\left(\frac{\nu}{\nu_c}\right)^n\right] \;\; \text{(Eq. 23)}
-```
+### First: How to Read the Symbols in This Section
 
-Because ``M`` and ``I_\perp`` are uncorrelated, we reconstruct them with separate scanner-matched FDK windows (`PairFilter`, the **only** setting fitted per scanner; extending Solomon et al., 2012 and Winslow et al., 2017) and apply **classic Kalender et al. (1988) ACNR to ``I_\perp`` only**, leaving ``M`` untouched!
+| Symbol | Plain-English Meaning | Where You See It in Figures 5A & 5B |
+|---|---|---|
+| **``a, c``** | Reconstructed **iodine** (``a``) and **water** (``c``) density images (g/cm³) | Gray anti-correlated cloud in Fig. 5A Panel C |
+| **``\mu_{\mathrm{VMI}}(E_0)``** | **Virtual Monoenergetic Image (VMI)** synthesized at energy ``E_0`` keV | CT slices in Fig. 5B Panels B & C |
+| **``M`` and ``E^\star``** | **Minimum-noise VMI** ``M`` at the single lowest-noise energy ``E^\star`` (~77 keV on Alpha) | Sharp CT slice in Fig. 5A Panel A |
+| **``\beta``** | Noise-decorrelation slope measured from odd/even half-view reconstructions | Removes all ``M``-correlated noise from iodine (Eq. 20) |
+| **``I_\perp``** | **Spectral complement** ``a - \beta M`` (carries spectral contrast only; noise uncorrelated with ``M``) | Glowing rod-only image in Fig. 5A Panel B |
+| **``\mathcal{A}(E_0), \mathcal{B}(E_0)``** | Energy mixing weights turning ``(M, I_\perp)`` into any VMI at ``E_0`` | Black and rose curves in Fig. 5A Panel D |
+| **``W_M(\nu), W_\perp(\nu)``** | Smooth FDK ramp-filter windows for ``M`` (sharp) and ``I_\perp`` (steep noise cut) | Black and rose curves in Fig. 5B Panel A |
 """
 
 # ╔═╡ 5a010002-5000-4000-8000-000000000001
@@ -1473,6 +1634,30 @@ let
     fig
 end
 
+# ╔═╡ 0c962011-eb64-531c-8149-85b2f46e6873
+md"""
+### Step-by-Step Guide to Figure 5A (Reading Eqs. 19–22 Visually)
+
+1. **Panel A: The Sharp Minimum-Noise Composite ``M``.**
+   This is our best, cleanest conventional CT image right at ``E^\star`` (`77 keV` on this scan). Every sharp rod boundary and soft-tissue structure lives cleanly inside ``M``, and we will **never** blur or alter ``M`` downstream.
+
+2. **Panel B: The Spectral Complement ``I_\perp = a - \beta M`` (Eq. 20).**
+   Look at what subtracting ``\beta M`` does visually: the uniform water body disappears into flat gray, leaving **only** the iodine and calcium spectral differences glowing cleanly against a neutral background!
+
+3. **Panel C: Proof of Noise Decorrelation (Odd/Even Half-View Noise).**
+   Inside the uniform solid-water body, the gray dots show original water vs. iodine pixel noise ``(\Delta c, \Delta a)`` tilted strongly along the negative diagonal (`r = -0.86`). After rotating into ``(\Delta M, \Delta I_\perp)`` (rose dots), the cloud turns **completely round and uncorrelated (`r = 0.04`)**! Because their noise is independent, we can now filter and denoise ``I_\perp`` freely **without ever breaking noise cancellation in ``M``**.
+
+4. **Panel D: How ``M`` and ``I_\perp`` Combine into Any VMI Energy (Eqs. 21–22).**
+   Watch the rose **Complement weight ``\mathcal{B}(E_0)``** as you slide **``E_0``**:
+   - At **`40 keV`**, ``\mathcal{B}`` is huge (`~16`), which gives strong iodine contrast *and* amplifies any noise left inside ``I_\perp``.
+   - At **`E^\star` (`77 keV`)**, ``\mathcal{B}(E^\star) = 0`` and ``\mathcal{A}(E^\star) = 1``: the VMI is **pure ``M``** with zero contribution from ``I_\perp``!
+   - At **`140 keV`**, ``\mathcal{B}`` turns negative (`~-2.5`), gently suppressing iodine and calcium contrast.
+
+!!! note "Credit & Context: Yes, ACNR Is Classic (Kalender 1988). Here Is What Stays the Same vs. What Changes"
+    - **What Kalender et al. (1988) already established:** Anti-correlated noise between reconstructed water ``c`` and iodine ``a`` images, and the classic ACNR algorithm itself (cancelling high-frequency anti-correlated noise via local high-pass regression), are foundational techniques that we **reuse intact** from basis-vmi rather than reinventing.
+    - **Why we pair it with ``(M, I_\perp)`` and `PairFilter` here:** Rotating into the uncorrelated pair ``(M, I_\perp)`` first (following Kalender et al., 1988; Grant et al., 2014) lets us (1) extend conventional CT kernel matching (Solomon et al., 2012; Winslow et al., 2017) to spectral VMIs using two separate FDK windows ``(W_M, W_\perp)``, (2) keep ``M``'s sharpness and noise floor completely untouched by running classic ACNR on ``I_\perp`` **only**, and (3) pass the cleaned ``(M, I_\perp)`` pair straight into Section 6's image-domain HYPR-LR!
+"""
+
 # ╔═╡ 5a010004-5000-4000-8000-000000000001
 let
     d = SEC5_DATA
@@ -1570,18 +1755,50 @@ let
     fig
 end
 
+# ╔═╡ 5a010005-5000-4000-8000-000000000001
+md"""
+### Step-by-Step Guide to Figure 5B (Reading Eq. 23 & ACNR Visually)
+
+1. **Panel A: Two Smooth FDK Windows (`PairFilter`, Eq. 23).**
+   Compare the black **Composite window ``W_M``** (gentle `n = 2` roll-off keeping diagnostic edge sharpness) against the rose **Complement window ``W_\perp``** (steep `n = 6` cliff cutting off high-frequency spectral noise). Because ``M`` and ``I_\perp`` are uncorrelated, filtering ``I_\perp`` harder never ruins noise cancellation in ``M``!
+
+2. **Panels B & C: Live Before-vs.-After ACNR at Your Chosen Energy ``E_0``.**
+   Compare the exact same reconstructed CT slice before (Panel B) and after (Panel C) running classic Kalender (1988) ACNR on ``I_\perp`` only:
+   *Try this:* Drag the **VMI Energy ``E_0``** slider above:
+   - At **`40 keV`**, Panel C is noticeably smoother than Panel B while every rod boundary stays crisp!
+   - At **`75–80 keV` (near ``E^\star``)**, Panels B and C become **virtually identical**, proving visually that ACNR leaves the composite ``M`` completely untouched!
+
+3. **Panel D: The Classic VMI Noise "U-Curve" Collapses Step by Step.**
+   Follow the three curves across `40–140 keV`:
+   - **Dashed gray (Raw FDK):** Explodes steeply at low energy (`40 keV`).
+   - **Solid black (Proj. HYPR):** Section 4's `3 × 3` count pooling already knocks down the entire `40 keV` wing dramatically.
+   - **Bold ochre (+ Classic ACNR):** Pulls the `40 keV` and `140 keV` wings down further while touching the exact same minimum floor at ``E^\star``. Yet look at `40 keV`: there is **still** excess spectral noise left in ``I_\perp`` compared to the floor at ``E^\star``, which sets up **Section 6 (Image-Domain HYPR-LR)**!
+"""
+
+# ╔═╡ 5a010006-5000-4000-8000-000000000001
+md"""
+!!! tip "Section 5 Checkpoint: What We Built and Why It Matters"
+    - **Why we never filter raw water and iodine differently:** Their noise is strongly anti-correlated (Fig. 5A Panel C); mismatched filters would break noise cancellation.
+    - **The uncorrelated pair ``(M, I_\perp)`` (Eqs. 19–22):** Rotating into the sharp minimum-noise VMI ``M`` and the noise-independent complement ``I_\perp = a - \beta M`` (using odd/even half-view covariance) lets every VMI be synthesized cleanly as ``\mathcal{A}(E_0) M + \mathcal{B}(E_0) I_\perp``.
+    - **Separate FDK windows + classic Kalender (1988) ACNR on ``I_\perp`` only (Eq. 23):** The fitted window pair ``(W_M, W_\perp)`` is the **only** scanner-specific setting in the entire chain; classic ACNR (reused directly from Kalender 1988 / basis-vmi) then cleans ``I_\perp`` only, leaving ``M``'s sharpness and noise texture untouched.
+    - **Where we go next (Section 6):** Remove the remaining spectral noise wing in ``I_\perp`` using **additive image-domain HYPR-LR** guided by ``M``'s local noise, with automatic risk-based window selection!
+"""
+
 # ╔═╡ 10000006-0000-4000-8000-000000000001
 md"""
 # 6. Image-Domain HYPR-LR and Risk-Based Window Selection (Eqs. 24–29)
 
-To remove the remaining spectral noise in ``I_\perp`` without ever dividing by ``M`` (solving Weakness 2 permanently!), we apply **additive composite-guided HYPR-LR** strictly within each 2D slice (**Eqs. 24–25**):
+At the end of Section 5, our sharp minimum-noise composite ``M`` is already quiet (`~26 HU`), yet the spectral complement ``I_\perp`` still carries noticeable mottled noise that drives `40 keV` VMI noise up above `100 HU`. Now we apply the **image-domain HYPR-LR** step to ``I_\perp`` within each slice (adjacent slices are never combined!), using **``M``'s own local noise** to stop averaging across edges and using **odd/even half-view risk** to pick the optimal window width automatically.
 
-```math
-\tilde{I}_{\perp,i} = \frac{\sum_{j \in \mathcal{N}_i} w_{ij}\, I_{\perp,j}}{\sum_{j \in \mathcal{N}_i} w_{ij}} \quad \text{(Eq. 24)}, \qquad
-w_{ij} = \exp\!\left[-\frac{(M_i - M_j)^2}{2(v_i + v_j)}\right] \quad \text{(Eq. 25)}
-```
+### First: How to Read the Symbols in This Section
 
-**One completely general, geometry-blind statistical rule:** Eq. (25) knows nothing about shapes or boundaries. It simply measures how many combined local noise standard deviations ``\sqrt{v_i + v_j}`` (from the odd/even half-view difference of ``M``) separate neighbor ``M_j`` from center pixel ``M_i``. Neighbors within ~1 noise standard deviation get weight near `1` (green); neighbors several noise standard deviations away automatically drop to `~0`. Window width ``W`` is chosen **automatically** from `{3..41}` by blind odd/even half-view risk!
+| Symbol | Plain-English Meaning | Where You See It in Figures 6A & 6B |
+|---|---|---|
+| **``v_i``** | Local noise variance of ``M`` at pixel ``i`` (measured in a `15 × 15` box from odd/even halves) | Sets the automatic edge scale in Fig. 6A Panel B |
+| **``w_{ij}``** | Composite-guided edge-stopping weight comparing ``M_i`` and ``M_j`` in units of ``v_i + v_j`` | Green rod-edge footprint in Fig. 6A Panel B |
+| **``\tilde{I}_{\perp,i}``** | **Denoised spectral complement** (additive average of ``I_\perp``; never divides by ``M``!) | Velvet-clean complement slice in Fig. 6A Panel D |
+| **``\tilde{a}, \tilde{c}``** | Final **denoised iodine** and **water** images recombined from untouched ``M`` and ``\tilde{I}_\perp`` | Final iodine slice in Fig. 6B Panel C |
+| **``\tilde{\mu}_{\mathrm{VMI}}(E_0)``** | Final **Proposed VMI** at energy ``E_0`` keV | Final clean CT slice in Fig. 6B Panel B; green curve in Panel D |
 """
 
 # ╔═╡ 6a010002-6000-4000-8000-000000000001
@@ -1715,6 +1932,26 @@ let
     fig
 end
 
+# ╔═╡ 6a010004-6000-4000-8000-000000000001
+md"""
+### Step-by-Step Guide to Figure 6A (Reading Eqs. 24–25 & Risk Selection Visually)
+
+1. **Panel A: Where We Zoom on the Full Composite ``M``.**
+   Start with the full reconstructed composite CT image ``M`` so you know exactly where we are in the phantom. The crisp white square marks a `41 × 41` pixel region sitting right on the circular rim of a bright iodine rod. Behind the scenes, Eq. (25) measures local noise ``\sqrt{v_i}`` in a `15 × 15` box around every pixel from the odd/even half-view difference (`~30 HU` in the thick center down to `~23 HU` near the rim), adapting automatically with zero tunable threshold.
+
+2. **Panel B: Zoomed CT Rod with Live Eq. (25) Weights ``w_{ij}`` (Zero Shape Rules!).**
+   Zoom straight inside Panel A's white box! The dashed `W × W` search window is centered on a pixel just inside the bright iodine rod (black/white center dot). Notice that **Eq. (25) knows nothing about circles or rods**: it simply evaluates ``\exp[-(M_i - M_j)^2 / (2(v_i + v_j))]`` at every pixel in the square. Every neighbor whose composite CT value ``M_j`` stays within roughly `1–2` noise standard deviations (`~40–80 HU` here) of the center pixel lights up **forest green**, whereas any neighbor sitting several noise standard deviations away from ``M_i`` (like the dark water pixels outside, which are `> 8` noise standard deviations darker) automatically drops to **`w ≈ 0`**! That purely statistical test is why the green footprint stops right along the real anatomy without any boundary detector or hand-tuned threshold.
+
+3. **Panel C: Automatic Window Selection by Blind Odd/Even Risk.**
+   The rose curve plots the odd/even half-view risk of ``I_\perp`` across all 8 candidate widths (`3` to `41` pixels) without ever seeing ground truth:
+   - At tiny widths (`3` or `5`), noise is still high (high risk).
+   - At the forest-green **Auto Pick**, noise and bias hit their lowest total error.
+   - Pushing wider risks smearing faint structures that have weak contrast in ``M``.
+
+4. **Panel D: The Velvet-Clean Denoised Complement ``\tilde{I}_\perp`` (Eq. 24).**
+   Compare Panel D directly against **Figure 5A Panel B** (same `-3` to `18 mg/mL` window): switching the window dropdown from `3` → `15` → `31` melts away the mottled background noise in ``I_\perp`` while every glowing rod edge stays sharp!
+"""
+
 # ╔═╡ 6b010002-6000-4000-8000-000000000001
 md"""
 ## 6.2 Recombining into Final Basis Images & VMIs (Eqs. 26–29)
@@ -1817,25 +2054,52 @@ let
     fig
 end
 
+# ╔═╡ 6b010004-6000-4000-8000-000000000001
+md"""
+!!! note "Honest Physical Limitation (Why We Check the XCAT Heart in Section 8)"
+    Because the weights ``w_{ij}`` in **Eq. (25)** depend **only on ``M``**, image-domain HYPR-LR protects every edge that is visible in ``M``. Small or faint iodinated structures whose contrast in ``M`` is weak (such as a low-contrast coronary lesion or subtle plaque) can receive less edge protection in ``I_\perp``. That exact trade-off is why we keep the projection patch tiny (`3 × 3`), select the image window automatically by risk, and test directly on the **0.39 mm XCAT coronary artery** in **Section 8**!
+"""
+
+# ╔═╡ 6b010005-6000-4000-8000-000000000001
+md"""
+### Step-by-Step Guide to Figure 6B (Reading Eqs. 26–29 Visually)
+
+1. **Panels A & B: Dramatic Final Cleanup at Low Energy (e.g., ``50 keV``) with Zero Edge Blur.**
+   Compare **Before Image HYPR** (Panel A, `Proj. HYPR + Classic ACNR`) directly against **Final Proposed** (Panel B, adding Image HYPR on ``I_\perp``) on the exact same `-150` to `350 HU` display window:
+   - At **`50 keV`** (and even more starkly down at **`40 keV`**), the noisy grainy texture across the solid-water body collapses dramatically while every single iodine and calcium rod stays crisp and bright!
+   - *Try this:* Sweep **``E_0``** from `40` → `50` → `75` → `140 keV` and watch how smooth and uniform the image noise stays across the entire energy spectrum!
+
+2. **Panel C: Clean Final Iodine Map ``\tilde{a}`` (Eq. 26).**
+   Recombining ``\tilde{a} = \beta M + \tilde{I}_\perp`` gives a crisp, quantitative iodine map (`mg/mL`) with low background noise and sharp rod circles.
+
+3. **Panel D: The Entire Chain's Noise Collapse in One Picture.**
+   Trace the four progressive stages from `Raw FDK` (dashed gray) → `Proj. HYPR` (black) → `+ Classic ACNR` (ochre) → **Final Proposed Chain** (bold forest green): the massive `40 keV` noise wall collapses almost all the way down onto the minimum-noise composite floor (`~26 HU`), making low-energy VMIs nearly as quiet as conventional 70–80 keV CT!
+"""
+
+# ╔═╡ 6b010006-6000-4000-8000-000000000001
+md"""
+!!! tip "Section 6 Checkpoint: What We Built and Why It Matters"
+    - **Zero blow-up in air or lung (Eq. 24):** Additive pooling of ``I_\perp`` never divides by the composite ``M``, permanently solving classical HYPR-LR's near-zero instability from Section 3.
+    - **Adaptive edge-stopping & automatic window width (Eq. 25):** Local `15 × 15` odd/even variance ``v_i`` stops averaging across rod boundaries with zero tunable edge threshold (Fig. 6A Panel B), and blind odd/even risk picks the optimal width from `{3..41}` automatically (Panel C), strictly within each 2D slice.
+    - **Composite ``M`` stays untouched (Eqs. 26–29):** Every final VMI inherits ``M``'s exact FDK resolution and noise floor while stripping away the spectral noise wings in ``I_\perp`` (Fig. 6B Panel D).
+    - **Where we go next (Section 7):** Dissect that exact VMI noise curve analytically with **Eq. (30)** (separating the composite floor, spectral complement wing, and cross term across every building block).
+"""
+
 # ╔═╡ 10000007-0000-4000-8000-000000000001
 md"""
 # 7. VMI Noise as a Function of Energy (Eq. 30)
 
-Because every VMI is ``\mathcal{A}(E) M + \mathcal{B}(E) I_\perp``, its noise curve across energy ``E`` is completely governed by just **three covariance numbers** ``(\sigma_M, \sigma_\perp, \rho)`` (**Eq. 30**):
+In **Figure 6B Panel D**, you watched the low-energy VMI noise curve drop stage by stage from `Raw FDK` down to the `Proposed Chain`. Here we explain **why** every VMI noise curve has that exact shape using a simple 3-parameter formula (**Eq. 30**) that works both on our simulated stages *and* on real clinical scanners whose internal images are hidden inside a vendor black box!
 
-```math
-\sigma_{\mathrm{HU}}(E)
-=
-\frac{1000}{\mu_{\mathrm{w}}(E)}
-\sqrt{
-\mathcal{A}(E)^2 \sigma_M^2
-+
-\mathcal{B}(E)^2 \sigma_\perp^2
-+
-2\mathcal{A}(E)\mathcal{B}(E)\rho\,\sigma_M\sigma_\perp
-}
-\qquad \text{(Eq. 30)}
-```
+### First: How to Read the Symbols in This Section
+
+| Symbol | Plain-English Meaning | Where You See It in Figure 7 |
+|---|---|---|
+| **``\sigma_{\mathrm{HU}}(E)``** | CT-number noise standard deviation (HU) of a VMI at energy ``E`` keV | Smooth fitted curves vs. measured dots in Fig. 7 Panels A & B |
+| **``\sigma_M``** | Noise of the sharp **minimum-noise composite ``M``** (reported in HU at ``E^\star``) | Flat dotted floor in Fig. 7 Panel B; table column 2 |
+| **``\sigma_\perp``** | Noise left inside the **spectral complement ``I_\perp``** (mg/mL of iodine) | Collapsing rose wing in Fig. 7 Panel B; table column 3 |
+| **``\rho``** | Noise correlation between ``M`` and ``I_\perp`` (near `0` after Section 5's rotation) | Cross term in Eq. (30); listed in the summary table below |
+| **``\mu_{\mathrm{w}}(E)``** | X-ray attenuation of pure water at energy ``E`` keV (converts attenuation to HU) | Scales the square-root noise into Hounsfield Units in Eq. (30) |
 """
 
 # ╔═╡ 7a010002-7000-4000-8000-000000000001
@@ -1988,6 +2252,31 @@ let
     )
 end
 
+# ╔═╡ 7a010005-7000-4000-8000-000000000001
+md"""
+### Step-by-Step Guide to Figure 7 (Reading Eq. 30 Visually)
+
+1. **Panel A: Three Numbers Explain Every VMI Noise Curve.**
+   Every smooth **Eq. (30)** curve passes directly through all 11 measured solid-water noise dots (`40–140 keV`, RMS misfit `≤ 0.1%`). That same 3-parameter law holds on real clinical scans from all three vendor systems!
+
+2. **Panel B: Dissecting the Curve Into Floor vs. Wing.**
+   Switch the **Inspect Chain Stage** dropdown from `Raw FDK` → `Proj. HYPR` → `+ Classic ACNR` → `Proposed Chain` and watch two things happen simultaneously:
+   - The dotted black **Composite Floor** (``\mathcal{A}(E)\sigma_M``) stays rock-steady (`25.7 HU` at `E*`) across every image-domain stage.
+   - The solid rose **Spectral Wing** (``|\mathcal{B}(E)|\sigma_\perp``) starts towering above `200 HU` at `40 keV` in `Raw FDK` and collapses completely beneath the composite floor in `Proposed Chain`! Notice how the tiny remaining cross-term ``\rho > 0`` also explains why the green total curve sits slightly below the dotted floor above `80 keV` (where ``\mathcal{B}(E) < 0``).
+
+3. **Fitted Parameter Table Above (Exact Stage-by-Stage Numbers):**
+   Read down the table: **Composite noise ``\sigma_M``** stays locked at **`25.7 HU`** across `Proj. HYPR`, `+ Classic ACNR`, and `Proposed Chain` (zero blurring of ``M``!), while **Complement noise ``\sigma_\perp``** drops step by step (`100%` → `61%` → `42%` → **`8%`**, a **`92%`** reduction!).
+"""
+
+# ╔═╡ 7a010006-7000-4000-8000-000000000001
+md"""
+!!! tip "Section 7 Checkpoint: What Eq. (30) Proves"
+    - **Universal two-image noise law (Eq. 30):** Every VMI noise curve across energy is governed by just three numbers: ``(\sigma_M, \sigma_\perp, \rho)``.
+    - **Why our chain flattens VMI noise without softening conventional CT:** Every image-domain stage preserves ``\sigma_M`` at `25.7 HU` while cutting ``\sigma_\perp`` by **`92%`** (`3.54 → 0.27 mg/mL`), pushing low-energy VMIs down onto the composite floor.
+    - **Why vendor noise curves differ on physical scans:** Different clinical systems simply retain different fractions of complement noise ``\sigma_\perp``, not different underlying physics!
+    - **Where we go next (Section 8):** Verify our step-by-step chain against one single production call to `BS.vmi_pipeline`, and put it to the ultimate anatomical stress test on the **XCAT adult male coronary artery and calcified plaque**!
+"""
+
 # ╔═╡ 10000008-0000-4000-8000-000000000001
 md"""
 # 8. End-to-End Chain Verification and XCAT Coronary Zoom
@@ -2033,6 +2322,15 @@ let
     colgap!(fig.layout, 26)
     fig
 end
+
+# ╔═╡ 36bad9f4-999c-531f-ad62-87fbaee9e101
+md"""
+### Step-by-Step Guide to Figure 8A (End-to-End Gammex Verification)
+
+Compare **Raw FDK (Panel A)**, **One-Call Proposed Chain (Panel B)**, and the **Noise-Free Reference (Panel C)** straight across one row on the exact same `-150` to `350 HU` window:
+- At **`50 keV`** (or down at **`40 keV`**), Panel B suppresses the heavy low-energy noise cleanly while keeping every circular rod edge sharp and matching Panel C's CT numbers.
+- Notice Panel C's subtitle: our manual step-by-step chain from Sections 4–6 matches one single production call to `BS.vmi_pipeline(; denoiser = HYPR_CHAIN, use_acnr = true, ...)` to `< 0.05 HU` across every energy (see the full energy table below Figure 8B)!
+"""
 
 # ╔═╡ 8a010004-8000-4000-8000-000000000001
 let
@@ -2115,6 +2413,18 @@ let
     )
 end
 
+# ╔═╡ ff21055e-68ec-574b-a8cc-ac35e7f440be
+md"""
+### Step-by-Step Guide to Figure 8B (Reading the XCAT Coronary Stress Test)
+
+1. **Panel A: Full `200 mm` XCAT Heart Slice (Orientation First).**
+   Shows the entire reconstructed cardiac field of view (heart chambers, myocardium, aorta, surrounding lungs, sternum, and spine) using our **Proposed Chain**. The crisp white square marks the exact `60 × 60 mm` region around the **bifurcating iodinated LAD coronary artery and calcified plaque** zoomed in Panels B–D. Blind odd/even half-view risk automatically selected a tighter **`W = 21 px`** window for this fine cardiac anatomy (vs. `31 px` on Gammex 472) with zero manual retuning!
+2. **Panel B vs. Panel C (Native `0.39 mm` Coronary Zoom: Raw FDK vs. Proposed Chain):**
+   At **`50 keV`** (or **`40 keV`**), myocardial noise drops by **`51–59%`** while the narrow bifurcating iodinated coronary artery and dense white calcified plaque stay razor-sharp (`98–99%` coronary lumen contrast recovery!).
+3. **Panel D (Noise-Free Reference):**
+   Comparing Panel C directly against Panel D confirms the proposed chain recovers the true arterial-phase coronary lumen and calcified plaque anatomy without blurring vessel borders or inventing artifacts.
+"""
+
 # ╔═╡ 8a010006-8000-4000-8000-000000000001
 md"""
 !!! tip "Walkthrough Complete: All 30 Equations Live in Browser WebAssembly"
@@ -2129,57 +2439,78 @@ md"""
 # ╔═╡ Cell order:
 # ╟─00000001-0000-4000-8000-000000000007
 # ╟─00000001-0000-4000-8000-000000000008
-# ╠═00000001-0000-4000-8000-000000000001
-# ╠═00000001-0000-4000-8000-000000000002
-# ╠═00000001-0000-4000-8000-000000000003
-# ╠═00000001-0000-4000-8000-000000000004
-# ╠═00000001-0000-4000-8000-000000000005
-# ╠═00000001-0000-4000-8000-000000000006
-# ╠═00000001-0000-4000-8000-000000000009
-# ╠═00000001-0000-4000-8000-000000000010
+# ╟─00000001-0000-4000-8000-000000000001
+# ╟─00000001-0000-4000-8000-000000000002
+# ╟─00000001-0000-4000-8000-000000000003
+# ╟─00000001-0000-4000-8000-000000000004
+# ╟─00000001-0000-4000-8000-000000000005
+# ╟─00000001-0000-4000-8000-000000000006
+# ╟─00000001-0000-4000-8000-000000000009
+# ╟─00000001-0000-4000-8000-000000000010
 # ╟─10000001-0000-4000-8000-000000000001
-# ╠═1a010001-1000-4000-8000-000000000001
+# ╟─1a010001-1000-4000-8000-000000000001
 # ╟─1a010002-1000-4000-8000-000000000001
 # ╟─1a010003-1000-4000-8000-000000000001
+# ╟─1b010001-1000-4000-8000-000000000001
 # ╟─10000002-0000-4000-8000-000000000001
-# ╠═2a010001-2000-4000-8000-000000000001
+# ╟─2a010001-2000-4000-8000-000000000001
 # ╟─2a010002-2000-4000-8000-000000000001
 # ╟─2a010003-2000-4000-8000-000000000001
 # ╟─2a010004-2000-4000-8000-000000000001
-# ╠═2b010001-2000-4000-8000-000000000001
+# ╟─2a010005-2000-4000-8000-000000000001
+# ╟─2b010001-2000-4000-8000-000000000001
 # ╟─2b010002-2000-4000-8000-000000000001
 # ╟─2b010003-2000-4000-8000-000000000001
 # ╟─2b010004-2000-4000-8000-000000000001
+# ╟─2b010005-2000-4000-8000-000000000001
+# ╟─2b010006-2000-4000-8000-000000000001
 # ╟─10000003-0000-4000-8000-000000000001
-# ╠═3a010001-3000-4000-8000-000000000001
+# ╟─3a010001-3000-4000-8000-000000000001
 # ╟─3a010002-3000-4000-8000-000000000001
 # ╟─3a010003-3000-4000-8000-000000000001
+# ╟─3a010004-3000-4000-8000-000000000001
+# ╟─3a010005-3000-4000-8000-000000000001
 # ╟─10000004-0000-4000-8000-000000000001
-# ╠═4a010001-4000-4000-8000-000000000001
+# ╟─4a010001-4000-4000-8000-000000000001
+# ╟─60cd54b3-3834-5051-b4ff-7b088c564cd6
 # ╟─4a010002-4000-4000-8000-000000000001
 # ╟─4a010003-4000-4000-8000-000000000001
+# ╟─8972da8c-e444-5d1a-808e-b7b217d60e58
 # ╟─4a010004-4000-4000-8000-000000000001
+# ╟─4a010005-4000-4000-8000-000000000001
+# ╟─4a010006-4000-4000-8000-000000000001
 # ╟─10000005-0000-4000-8000-000000000001
-# ╠═5a010001-5000-4000-8000-000000000001
+# ╟─5a010001-5000-4000-8000-000000000001
 # ╟─5a010002-5000-4000-8000-000000000001
 # ╟─5a010003-5000-4000-8000-000000000001
+# ╟─0c962011-eb64-531c-8149-85b2f46e6873
 # ╟─5a010004-5000-4000-8000-000000000001
+# ╟─5a010005-5000-4000-8000-000000000001
+# ╟─5a010006-5000-4000-8000-000000000001
 # ╟─10000006-0000-4000-8000-000000000001
-# ╠═6a010001-6000-4000-8000-000000000001
+# ╟─6a010001-6000-4000-8000-000000000001
 # ╟─6a010002-6000-4000-8000-000000000001
 # ╟─6a010003-6000-4000-8000-000000000001
-# ╠═6b010001-6000-4000-8000-000000000001
+# ╟─6a010004-6000-4000-8000-000000000001
+# ╟─6b010001-6000-4000-8000-000000000001
 # ╟─6b010002-6000-4000-8000-000000000001
 # ╟─6b010003-6000-4000-8000-000000000001
+# ╟─6b010004-6000-4000-8000-000000000001
+# ╟─6b010005-6000-4000-8000-000000000001
+# ╟─6b010006-6000-4000-8000-000000000001
 # ╟─10000007-0000-4000-8000-000000000001
-# ╠═7a010001-7000-4000-8000-000000000001
+# ╟─7a010001-7000-4000-8000-000000000001
 # ╟─7a010002-7000-4000-8000-000000000001
 # ╟─7a010003-7000-4000-8000-000000000001
 # ╟─7a010004-7000-4000-8000-000000000001
+# ╟─7a010005-7000-4000-8000-000000000001
+# ╟─7a010006-7000-4000-8000-000000000001
 # ╟─10000008-0000-4000-8000-000000000001
-# ╠═8a010001-8000-4000-8000-000000000001
+# ╟─8a010001-8000-4000-8000-000000000001
 # ╟─8a010002-8000-4000-8000-000000000001
 # ╟─8a010003-8000-4000-8000-000000000001
+# ╟─36bad9f4-999c-531f-ad62-87fbaee9e101
 # ╟─8a010004-8000-4000-8000-000000000001
 # ╟─8a010005-8000-4000-8000-000000000001
+# ╟─ff21055e-68ec-574b-a8cc-ac35e7f440be
 # ╟─8a010006-8000-4000-8000-000000000001
